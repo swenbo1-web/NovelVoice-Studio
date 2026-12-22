@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -61,8 +63,34 @@ from .llm_manager import StrataManager
 from .novel_parser import parse_chapter
 
 TQDM_BAR_RE = re.compile(r"\d+%\|.*\|")
+VOICE_PROG_RE = re.compile(r"\[VoiceWorker\]\s*\((\d+)/(\d+)\)")
+WORKER_NOISE_PATTERNS = (
+    ">> starting inference...",
+    "text after normalization:",
+    "Use the specified emotion vector",
+    "torch.Size([",
+    ">> gpt_gen_time:",
+    ">> s2mel_time:",
+    ">> bigvgan_time:",
+    ">> Total inference time:",
+    ">> Generated audio length:",
+    ">> RTF:",
+    ">> wav file saved to:",
+    "Setting `pad_token_id`",
+    "Passing a tuple of `past_key_values`",
+    "GPT2InferenceModel has generative capabilities",
+    "trust_remote_code=True",
+    "owner of the model architecture",
+    "not the owner of the model architecture",
+)
 _FP_CACHE: dict[tuple[str, int, int], str] = {}
 INPUT_HASH_SCHEMA_VER = "scene-clean-v4"
+
+
+def _is_worker_noise(line: str) -> bool:
+    if TQDM_BAR_RE.search(line):
+        return True
+    return any(p in line for p in WORKER_NOISE_PATTERNS)
 
 
 def _file_fingerprint(path: str | Path | None) -> str:
@@ -167,7 +195,11 @@ def _run_worker(
     log_fn: Callable[[str], None],
     job_id: str | None = None,
     on_seg_result: Callable[[dict[str, Any]], None] | None = None,
+    on_line: Callable[[str], None] | None = None,
 ) -> None:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -176,6 +208,7 @@ def _run_worker(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        env=env,
     )
     if job_id:
         with _STATE_LOCK:
@@ -195,13 +228,18 @@ def _run_worker(
                     except Exception as e:
                         log_fn(f"Failed to handle SEG_RESULT: {e}")
                 continue
-            # Filter noisy tqdm progress-bar frames so the 40k job log preserves startup/timing lines
-            if TQDM_BAR_RE.search(s):
-                continue
-            log_fn(s)
             tail.append(s)
             if len(tail) > 30:
                 tail.pop(0)
+            if on_line:
+                try:
+                    on_line(s)
+                except Exception:
+                    pass
+            # Filter noisy tqdm/per-segment debug lines to keep logs concise & cut SQLite write I/O
+            if _is_worker_noise(s):
+                continue
+            log_fn(s)
             if _is_cancelled(job_id):
                 if proc.poll() is None:
                     proc.terminate()
@@ -267,6 +305,15 @@ def _ensure_voices(
             refs_json = Path(td) / "existing_voices.json"
             in_json.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
             refs_json.write_text(json.dumps(existing_refs, ensure_ascii=False, indent=2), encoding="utf-8")
+            def _on_voice_line(ln: str) -> None:
+                if not job_id:
+                    return
+                m = VOICE_PROG_RE.search(ln)
+                if m:
+                    cur_v, tot_v = int(m.group(1)), max(1, int(m.group(2)))
+                    frac_v = min(1.0, cur_v / tot_v)
+                    update_job(job_id, progress=0.32 + 0.12 * frac_v, message=f"捏音色中 ({cur_v}/{tot_v} 角色)")
+
             _run_worker(
                 [
                     QWENTTS_PYTHON,
@@ -280,6 +327,7 @@ def _ensure_voices(
                 ],
                 log_fn,
                 job_id=job_id,
+                on_line=_on_voice_line,
             )
             results = json.loads(out_json.read_text(encoding="utf-8"))
         with tx() as conn:
@@ -388,6 +436,8 @@ def _synth_segments_streaming(
 
     total_tasks = len(tasks)
     done_counter = {"n": 0, "failed": 0}
+    recent_gen: deque[float] = deque(maxlen=15)
+    recent_rtf: deque[float] = deque(maxlen=15)
 
     def on_seg_result(r: dict[str, Any]) -> None:
         nonlocal first_seg_sec, assembly_sec_total
@@ -396,6 +446,12 @@ def _synth_segments_streaming(
         sid = int(r["seg_id"])
         cid = int(r.get("chapter_id", 0))
         done_counter["n"] += 1
+        gen_s = float(r.get("gen_s", 0.0) or 0.0)
+        rtf_v = float(r.get("rtf", 0.0) or 0.0)
+        if not r.get("skipped") and gen_s > 0.0:
+            recent_gen.append(gen_s)
+        if not r.get("skipped") and rtf_v > 0.0:
+            recent_rtf.append(rtf_v)
         with tx() as conn:
             if r.get("ok") and r.get("out_wav"):
                 conn.execute(
@@ -411,7 +467,19 @@ def _synth_segments_streaming(
                 )
         if job_id and total_tasks > 0:
             frac = done_counter["n"] / total_tasks
-            update_job(job_id, progress=0.45 + 0.50 * frac, message=f"合成中 ({done_counter['n']}/{total_tasks})")
+            extra = ""
+            if recent_rtf:
+                avg_rtf = sum(recent_rtf) / len(recent_rtf)
+                extra += f" · RTF {avg_rtf:.2f}x"
+            if recent_gen and total_tasks > done_counter["n"]:
+                rem_min = max(1, int(round((total_tasks - done_counter["n"]) * (sum(recent_gen) / len(recent_gen)) / 60.0)))
+                extra += f" · 约剩 {rem_min} 分"
+            ch_lbl = f"第{cid}章 " if cid > 0 else ""
+            update_job(
+                job_id,
+                progress=0.45 + 0.50 * frac,
+                message=f"合成中 {ch_lbl}({done_counter['n']}/{total_tasks}{extra})",
+            )
 
         if cid in pending_by_ch:
             pending_by_ch[cid].discard(sid)

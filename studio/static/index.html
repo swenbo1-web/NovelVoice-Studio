@@ -59,9 +59,46 @@
   .b-fail { background: #421d1d; color: #ff8585; }
   button.btn.danger { background: #c0392b; color: #fff; }
   pre.log {
-    background: #0a0c10; color: #9de2b3; padding: 12px; border-radius: 8px;
-    max-height: 280px; overflow: auto; font-size: 12px; line-height: 1.5; white-space: pre-wrap;
+    background: #0a0c10; color: #c9d4e4; padding: 12px 14px; border-radius: 8px;
+    max-height: 340px; overflow: auto; font-size: 12px; line-height: 1.55; white-space: pre-wrap;
+    font-family: Consolas, "Cascadia Mono", "Microsoft YaHei", monospace; margin: 10px 0 0;
   }
+  .log-line { display: block; padding: 1px 0; }
+  .log-ok { color: #58e394; }
+  .log-info { color: #7bb0ff; }
+  .log-warn { color: #f5c15d; }
+  .log-err { color: #ff8585; font-weight: 600; }
+  .log-dim { color: #96a2b4; }
+  .stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px 0 10px; }
+  @media (max-width: 720px) { .stepper { grid-template-columns: repeat(2, 1fr); } }
+  .step-pill {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 10px; font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px;
+  }
+  .step-pill.active { border-color: var(--accent); background: #16243d; color: #b8d4ff; font-weight: 600; }
+  .step-pill.done { border-color: #1f5c3a; background: #122a1d; color: #6be8a1; }
+  .step-pill.paused { border-color: #6b5320; background: #2d2410; color: #f5c15d; }
+  .step-pill.failed { border-color: #6b2626; background: #2d1414; color: #ff8585; }
+  .prog-track {
+    width: 100%; height: 10px; background: #0d1016; border: 1px solid var(--border);
+    border-radius: 999px; overflow: hidden; margin: 6px 0 12px;
+  }
+  .prog-fill {
+    height: 100%; width: 0%; background: linear-gradient(90deg, #3b7bff, #57b5ff);
+    transition: width 0.4s ease; border-radius: 999px;
+  }
+  .prog-fill.done { background: linear-gradient(90deg, #1e9e5a, #4ee08e); }
+  .prog-fill.paused { background: linear-gradient(90deg, #b8841b, #f5c15d); }
+  .prog-fill.failed { background: linear-gradient(90deg, #a62b2b, #ff6b6b); }
+  .metrics-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 10px; }
+  @media (max-width: 900px) { .metrics-grid { grid-template-columns: repeat(2, 1fr); } }
+  .metric-box {
+    background: #11141b; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  }
+  .metric-label { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .metric-val { font-size: 13.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .log-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; margin-top: 6px; }
+  .btn-xs { padding: 4px 10px !important; font-size: 12px !important; border-radius: 6px !important; }
   .seg-card {
     background: var(--card2); border: 1px solid var(--border); border-radius: 8px;
     padding: 12px; margin-bottom: 10px;
@@ -136,9 +173,40 @@
     </div>
 
     <div class="card">
-      <div class="row" style="justify-content:space-between;">
-        <strong>任务日志（Strata → VoiceDesign → IndexTTS-2 → FFmpeg 串行独占显存）</strong>
+      <div class="row" style="justify-content:space-between; align-items:center;">
+        <div>
+          <strong>任务进度与日志</strong>
+          <span class="muted" id="jobSummaryMsg" style="margin-left:8px;">等待任务…</span>
+        </div>
         <span id="jobStatus" class="badge b-pending">空闲</span>
+      </div>
+
+      <div class="stepper" id="stageStepper">
+        <div class="step-pill" data-stage="1">① 剧本解析</div>
+        <div class="step-pill" data-stage="2">② 角色捏音色</div>
+        <div class="step-pill" data-stage="3">③ 语音合成</div>
+        <div class="step-pill" data-stage="4">④ 封装交付</div>
+      </div>
+
+      <div class="prog-track"><div class="prog-fill" id="jobProgBar"></div></div>
+
+      <div class="metrics-grid">
+        <div class="metric-box"><div class="metric-label">当前章节</div><div class="metric-val" id="mChapter">-</div></div>
+        <div class="metric-box"><div class="metric-label">句数 / 角色进度</div><div class="metric-val" id="mItems">-</div></div>
+        <div class="metric-box"><div class="metric-label">近期均速 (RTF)</div><div class="metric-val" id="mRtf">-</div></div>
+        <div class="metric-box"><div class="metric-label">已用 / 预计剩余</div><div class="metric-val" id="mEta">-</div></div>
+        <div class="metric-box"><div class="metric-label">已封装可同步</div><div class="metric-val" id="mReady">-</div></div>
+      </div>
+
+      <div class="log-toolbar">
+        <div class="row" style="gap:8px;">
+          <button class="btn secondary btn-xs" id="btnLogMode" onclick="toggleLogMode()">视图：精简日志</button>
+          <label class="muted" style="font-size:12px; cursor:pointer;"><input id="chkAutoScroll" type="checkbox" checked /> 自动滚底</label>
+          <span class="muted" id="logHiddenCount" style="font-size:12px;"></span>
+        </div>
+        <div class="row" style="gap:8px;">
+          <button class="btn secondary btn-xs" onclick="copyJobLog()">复制日志</button>
+        </div>
       </div>
       <pre class="log" id="jobLog">暂无运行中的任务…</pre>
     </div>
@@ -194,6 +262,61 @@
 <script>
 let currentBookId = null;
 let pollTimer = null;
+let logCompactMode = true;
+let lastRenderedJob = null;
+
+const NOISE_LOG_PATTERNS = [
+  />> starting inference\.\.\./,
+  /text after normalization:/,
+  /Use the specified emotion vector/,
+  /torch\.Size\(\[/,
+  />> gpt_gen_time:/,
+  />> s2mel_time:/,
+  />> bigvgan_time:/,
+  />> Total inference time:/,
+  />> Generated audio length:/,
+  />> RTF:/,
+  />> wav file saved to:/,
+  /Setting `pad_token_id`/,
+  /Passing a tuple of `past_key_values`/,
+  /GPT2InferenceModel has generative capabilities/,
+  /trust_remote_code=True/,
+  /owner of the model architecture/,
+  /not the owner of the model architecture/,
+];
+
+function isNoiseLogLine(line) {
+  return NOISE_LOG_PATTERNS.some(re => re.test(line));
+}
+
+function escapeHtml(str) {
+  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function fmtDurationSec(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '-';
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}时${String(m).padStart(2, '0')}分`;
+  if (m > 0) return `${m}分${String(s).padStart(2, '0')}秒`;
+  return `${s}秒`;
+}
+
+function toggleLogMode() {
+  logCompactMode = !logCompactMode;
+  document.getElementById('btnLogMode').textContent = logCompactMode ? '视图：精简日志' : '视图：完整原始日志';
+  if (lastRenderedJob) renderJob(lastRenderedJob);
+}
+
+async function copyJobLog() {
+  if (!lastRenderedJob) return;
+  try {
+    await navigator.clipboard.writeText(lastRenderedJob.log_text || lastRenderedJob.message || '');
+    document.getElementById('logHiddenCount').textContent = '已复制当前日志到剪贴板';
+  } catch (e) {}
+}
 
 document.querySelectorAll('nav button').forEach(btn => {
   btn.onclick = () => {
@@ -284,18 +407,26 @@ async function startProduce(doParse, doVoices, doSynth) {
 
 async function pollLatestJob() {
   const jobs = await api(`/api/jobs?book_id=${currentBookId}`);
-  if (jobs.length) renderJob(jobs[0]);
+  if (jobs.length) {
+    renderJob(jobs[0]);
+    if (jobs[0].status === 'running') {
+      pollJob(jobs[0].job_id);
+    }
+  }
 }
 
 function pollJob(jobId) {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
-    const j = await api(`/api/jobs/${jobId}`);
-    renderJob(j);
-    if (j.status === 'done' || j.status === 'failed' || j.status === 'paused') {
-      clearInterval(pollTimer);
-      loadBooks();
-    }
+    try {
+      const j = await api(`/api/jobs/${jobId}`);
+      renderJob(j);
+      if (j.status === 'done' || j.status === 'failed' || j.status === 'paused') {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        loadBooks();
+      }
+    } catch (e) {}
   }, 2000);
 }
 
@@ -310,13 +441,134 @@ async function cancelActiveJob() {
 }
 
 function renderJob(j) {
+  lastRenderedJob = j;
+  const pct = Math.max(0, Math.min(100, (j.progress || 0) * 100));
+  const statusMap = { running: '运行中', done: '已完成', paused: '已暂停', failed: '失败' };
   const st = document.getElementById('jobStatus');
-  st.textContent = `${j.status} (${Math.round((j.progress||0)*100)}%)`;
+  st.textContent = `${statusMap[j.status] || j.status} · ${pct.toFixed(1)}%`;
   const cls = j.status === 'done' ? 'b-done' : j.status === 'failed' ? 'b-fail' : j.status === 'paused' ? 'b-pause' : 'b-run';
   st.className = 'badge ' + cls;
+  document.getElementById('jobSummaryMsg').textContent = j.message || '';
+
+  const bar = document.getElementById('jobProgBar');
+  bar.style.width = `${pct.toFixed(1)}%`;
+  bar.className = 'prog-fill' + (j.status === 'done' ? ' done' : j.status === 'paused' ? ' paused' : j.status === 'failed' ? ' failed' : '');
+
+  const rawText = j.log_text || j.message || '';
+  const allLines = rawText.split(/\r?\n/).filter(l => l.trim().length > 0);
+
+  // Detect active stage (1..4)
+  let stageIdx = 1;
+  const msg = j.message || '';
+  if (j.status === 'done') stageIdx = 5;
+  else if (/Stage 3|合成中|IndexTTS/.test(msg) || pct >= 45) stageIdx = 3;
+  else if (/Stage 2|捏音色|character voices/.test(msg) || pct >= 31) stageIdx = 2;
+  else stageIdx = 1;
+  document.querySelectorAll('#stageStepper .step-pill').forEach(el => {
+    const idx = parseInt(el.dataset.stage, 10);
+    el.className = 'step-pill';
+    if (idx < stageIdx || j.status === 'done') el.classList.add('done');
+    else if (idx === stageIdx) el.classList.add(j.status === 'failed' ? 'failed' : j.status === 'paused' ? 'paused' : 'active');
+  });
+
+  // Extract live telemetry from message + log tail (compatible with both running & new jobs)
+  let curCh = '-';
+  let itemsText = '-';
+  let doneN = 0, totalN = 0;
+  const ttsMatches = [];
+  const voiceMatches = [];
+  const readyChs = new Set();
+
+  for (const ln of allLines) {
+    let m = ln.match(/\[TTSWorker\]\s*\((\d+)\/(\d+)\)\s*ch=(\d+).*?gen=([0-9.]+)s\s+rtf=([0-9.]+)/);
+    if (m) {
+      ttsMatches.push({ done: +m[1], total: +m[2], ch: +m[3], gen: +m[4], rtf: +m[5] });
+      continue;
+    }
+    m = ln.match(/\[VoiceWorker\]\s*\((\d+)\/(\d+)\)/);
+    if (m) {
+      voiceMatches.push({ done: +m[1], total: +m[2] });
+      continue;
+    }
+    m = ln.match(/Parsing chapter (\d+)/);
+    if (m) curCh = `第 ${m[1]} 章 (解析)`;
+    m = ln.match(/第\s*(\d+)\s*章已即时封装完成|Chapter\s+(\d+)\s+assembled/);
+    if (m) readyChs.add(+(m[1] || m[2]));
+  }
+
+  const msgSeg = msg.match(/\((\d+)\/(\d+)/);
+  if (ttsMatches.length) {
+    const last = ttsMatches[ttsMatches.length - 1];
+    curCh = `第 ${last.ch} 章`;
+    doneN = msgSeg ? +msgSeg[1] : last.done;
+    totalN = msgSeg ? +msgSeg[2] : last.total;
+    itemsText = `${doneN} / ${totalN} 句`;
+  } else if (stageIdx === 2 && voiceMatches.length) {
+    const last = voiceMatches[voiceMatches.length - 1];
+    curCh = '角色捏声';
+    itemsText = `${last.done} / ${last.total} 角色`;
+  } else if (msgSeg) {
+    doneN = +msgSeg[1];
+    totalN = +msgSeg[2];
+    itemsText = `${doneN} / ${totalN}`;
+  }
+
+  // Rolling recent RTF & ETA
+  let rtfText = '-';
+  let etaText = '-';
+  const createdMs = j.created_at ? Date.parse(j.created_at) : NaN;
+  const updatedMs = j.updated_at ? Date.parse(j.updated_at) : Date.now();
+  const elapsedSec = !Number.isNaN(createdMs) ? Math.max(0, ((j.status === 'running' ? Date.now() : updatedMs) - createdMs) / 1000) : NaN;
+
+  if (ttsMatches.length) {
+    const recent = ttsMatches.slice(-15);
+    const avgRtf = recent.reduce((a, b) => a + b.rtf, 0) / recent.length;
+    const avgGen = recent.reduce((a, b) => a + b.gen, 0) / recent.length;
+    rtfText = `${avgRtf.toFixed(2)}x`;
+    if (j.status === 'running' && totalN > doneN) {
+      const remSec = (totalN - doneN) * avgGen;
+      etaText = `${fmtDurationSec(elapsedSec)} / 剩 ~${fmtDurationSec(remSec)}`;
+    } else {
+      etaText = `${fmtDurationSec(elapsedSec)} / 完成`;
+    }
+  } else if (!Number.isNaN(elapsedSec)) {
+    etaText = j.status === 'running' ? `已用 ${fmtDurationSec(elapsedSec)}` : `总耗时 ${fmtDurationSec(elapsedSec)}`;
+  }
+
+  document.getElementById('mChapter').textContent = curCh;
+  document.getElementById('mItems').textContent = itemsText;
+  document.getElementById('mRtf').textContent = rtfText;
+  document.getElementById('mEta').textContent = etaText;
+  document.getElementById('mReady').textContent = readyChs.size
+    ? `${readyChs.size} 章 (Ch ${Array.from(readyChs).sort((a,b)=>a-b).join(',')})`
+    : (j.status === 'done' ? '全部就绪' : '0 章');
+
+  // Render filtered or raw colorized log
   const pre = document.getElementById('jobLog');
-  pre.textContent = j.log_text || j.message || '';
-  pre.scrollTop = pre.scrollHeight;
+  const shouldStick = document.getElementById('chkAutoScroll').checked &&
+    (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 60 || pre.scrollTop === 0);
+
+  let hidden = 0;
+  const shown = [];
+  for (const ln of allLines) {
+    if (logCompactMode && isNoiseLogLine(ln)) {
+      hidden++;
+      continue;
+    }
+    let lineCls = 'log-dim';
+    if (/ERROR|failed|needs_review|traceback|Exception/i.test(ln)) lineCls = 'log-err';
+    else if (/QC retry|warning|暂停|RETRY/i.test(ln)) lineCls = 'log-warn';
+    else if (/✅|assembled|Completed|PASS|Model loaded|done in/i.test(ln)) lineCls = 'log-ok';
+    else if (/Stage \d|Parsing chapter|Starting Strata|Saved structured/i.test(ln)) lineCls = 'log-info';
+    shown.push(`<span class="log-line ${lineCls}">${escapeHtml(ln)}</span>`);
+  }
+  document.getElementById('logHiddenCount').textContent =
+    logCompactMode && hidden > 0 ? `已自动折叠 ${hidden} 行底层推理刷屏日志` : `共 ${allLines.length} 行`;
+
+  pre.innerHTML = shown.length ? shown.join('\n') : '<span class="muted">暂无日志…</span>';
+  if (document.getElementById('chkAutoScroll').checked && shouldStick) {
+    pre.scrollTop = pre.scrollHeight;
+  }
 }
 
 async function exportAbk(isFull) {

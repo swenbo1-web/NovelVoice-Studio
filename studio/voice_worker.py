@@ -35,6 +35,7 @@ from studio.voice_blueprint import (
     mutate_prompt_for_separation,
     pick_audition_text,
 )
+from studio.voice_cleaner import clean_ref_audio_breaths
 
 
 def _load_campplus(repo_dir: str, ckpt_path: str):
@@ -217,13 +218,14 @@ def main():
                     instruct=prompt,
                 )
                 wav = np.asarray(wavs[0], dtype=np.float32)
+                wav, cleaned_gaps = clean_ref_audio_breaths(wav, sr)
                 st = _analyze_wav(wav, sr, campplus)
                 sf.write(cand_path, wav, sr)
                 sim_narr, max_other, closest = _eval_similarity(st["emb"], refs, is_narrator)
                 print(
                     f"[VoiceWorker] ({idx}/{len(tasks)}) {name} cand{c_idx+1}: dur={st['dur']:.2f}s "
                     f"f0={st['f0_med']:.0f}Hz(±{st['f0_std']:.0f}) max_sim={max_other:.2f}({closest}) "
-                    f"gen={time.perf_counter()-t1:.1f}s",
+                    f"debreath={len(cleaned_gaps)} gen={time.perf_counter()-t1:.1f}s",
                     flush=True,
                 )
                 cand_list.append({
@@ -266,6 +268,7 @@ def main():
                     instruct=prompt,
                 )
                 wav = np.asarray(wavs[0], dtype=np.float32)
+                wav, cleaned_gaps = clean_ref_audio_breaths(wav, sr)
                 st = _analyze_wav(wav, sr, None if skip_guard else campplus)
                 if st["dur"] < 2.5 or st["rms"] < 0.005 or st["peak"] >= 0.995:
                     raise RuntimeError(f"Bad clip: dur={st['dur']:.2f}s rms={st['rms']:.5f} peak={st['peak']:.3f}")

@@ -30,6 +30,7 @@ if str(_STUDIO_DIR) not in sys.path:
     sys.path.insert(0, str(_STUDIO_DIR))
 from itts_accel import AccelConfig, LosslessIndexTTS25Engine, build_length_buckets
 from pronunciation import apply_pronunciation_guards, load_book_pronunciation
+from voice_cleaner import insert_breath_commas, soften_output_breaths, split_prosody_chunks
 
 ZH_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 TAG_SPLIT_RE = re.compile(r"(<[^|>\n]+\|[^>\n]+>)")
@@ -90,30 +91,72 @@ def _resolve_emo_bank_wav(emo_bank_dir: str, emotion: str) -> str | None:
     return None
 
 
+_RESTRAINED_EMOTIONS = {"冷峻", "急促", "轻嘲", "微怒", "低落", "温柔", "微喜"}
+_CLIMAX_EMOTIONS = {"愤怒", "悲伤", "开心", "惊讶", "害怕", "厌恶", "讽刺"}
+
+
 def _prepare_emo_vector(
     raw_vec: list[float] | None,
     seg_type: str,
     emotion: str,
     emo_alpha: float,
     tts_obj=None,
+    chunk_text: str = "",
 ) -> tuple[list[float] | None, float]:
-    """Pass ultra-restrained single-axis emotion vectors directly without artificial inflation."""
-    if emotion == "平静" or not isinstance(raw_vec, list) or len(raw_vec) != 8:
-        return None, 1.0
-    vec = [max(0.0, float(x)) for x in raw_vec]
+    """Calibrate single-axis emotion vectors into balanced Goldilocks ranges (expressive yet low-breath).
+
+    - Fixes legacy `冷峻` calm-washout (`vec[7] > 0.03`) in already-parsed DB rows without LLM re-parse.
+    - Keeps daily dialogue emotions in `[0.18, 0.24]` and climax emotions in `[0.24, 0.31]` (pre-bias),
+      avoiding both flat monotone delivery AND theatrical gasping inhales.
+    - Adds subtle punctuation micro-hints (`？` / `！`) ONLY for pure-calm dialogue/monologue chunks.
+    - Keeps narrator calm (`平静 -> None`, emotional narration `<= 0.16`).
+    """
+    is_dlg = seg_type in ("dialogue", "monologue")
+    ct = (chunk_text or "").strip()
+
+    has_vec = isinstance(raw_vec, list) and len(raw_vec) == 8
+    vec = [max(0.0, float(x)) for x in raw_vec] if has_vec else [0.0] * 8
     raw_sum = sum(vec)
-    if raw_sum < 0.03 or sum(vec[:7]) < 0.01:
-        return None, 1.0
 
-    # Only attenuate when emo_alpha < 1.0; NEVER inflate subtle vectors up!
-    if 0.0 < emo_alpha < 1.0:
-        vec = [x * emo_alpha for x in vec]
+    if emotion == "平静" or raw_sum < 0.03 or sum(vec[:7]) < 0.01:
+        if is_dlg and ct:
+            if ct.endswith(("？", "?")):
+                vec = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.0]
+            elif ct.endswith(("！", "!")):
+                vec = [0.0, 0.11, 0.0, 0.0, 0.0, 0.0, 0.06, 0.0]
+            else:
+                return None, 1.0
+        else:
+            return None, 1.0
+    else:
+        # Repair legacy `冷峻` calm-washout ([0,0,0,0,0,0.45,0,0.55]) cleanly
+        if emotion == "冷峻" and vec[7] > 0.03:
+            base_mag = max(0.20, raw_sum)
+            vec = [0.0, 0.0, 0.0, 0.0, 0.40 * base_mag, 0.60 * base_mag, 0.0, 0.0]
 
-    cap = 0.38 if seg_type in ("dialogue", "monologue") else 0.20
-    total = sum(vec)
-    if total > cap:
-        scale = cap / total
-        vec = [x * scale for x in vec]
+        if is_dlg:
+            if emotion in _CLIMAX_EMOTIONS:
+                lo, hi = 0.24, 0.31
+            elif emotion in _RESTRAINED_EMOTIONS:
+                lo, hi = 0.18, 0.24
+            else:
+                lo, hi = 0.18, 0.26
+            total = sum(vec)
+            if total > 1e-6:
+                target = max(lo, min(hi, total))
+                if abs(target - total) > 1e-4:
+                    scale = target / total
+                    vec = [x * scale for x in vec]
+        else:
+            cap = 0.16
+            total = sum(vec)
+            if total > cap:
+                scale = cap / total
+                vec = [x * scale for x in vec]
+
+        # Respect explicit attenuation when caller passes emo_alpha < 1.0
+        if 0.0 < emo_alpha < 1.0:
+            vec = [x * emo_alpha for x in vec]
 
     if tts_obj is not None and hasattr(tts_obj, "normalize_emo_vec"):
         vec = tts_obj.normalize_emo_vec(vec, apply_bias=True)
@@ -176,9 +219,9 @@ def main():
     parser.add_argument("--qwen-emo-narrator-scale", type=float, default=0.32)
     parser.add_argument("--compile-min-segments", type=int, default=80)
     parser.add_argument("--book-pron-json", default="")
-    parser.add_argument("--temperature", type=float, default=0.55)
-    parser.add_argument("--top-p", type=float, default=0.70)
-    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--temperature", type=float, default=0.66)
+    parser.add_argument("--top-p", type=float, default=0.76)
+    parser.add_argument("--top-k", type=int, default=25)
     parser.add_argument("--repetition-penalty", type=float, default=8.0)
     parser.add_argument("--num-beams", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=6)
@@ -393,11 +436,12 @@ def main():
         ch_id = int(task.get("chapter_id", 0))
         raw_text = task["text"]
         clean_text = _sanitize_text_for_tts(raw_text)
+        prosody_text = insert_breath_commas(clean_text)
         if args.version == "2.5":
-            infer_text = _apply_pinyin_notes_v25(clean_text, task.get("pinyin_notes"))
+            infer_text = _apply_pinyin_notes_v25(prosody_text, task.get("pinyin_notes"))
             infer_text = apply_pronunciation_guards(infer_text, book_pron_rules)
         else:
-            infer_text = clean_text
+            infer_text = prosody_text
         spk_wav = task["spk_audio_prompt"]
         emo_vec = task.get("emo_vector")
         seg_type = str(task.get("seg_type", "narrator"))
@@ -471,9 +515,25 @@ def main():
                 mode_tag = f"bank:{Path(bank_hit).stem}({eff_alpha:.2f})"
             else:
                 eff_vec, eff_alpha = _prepare_emo_vector(
-                    emo_vec, seg_type, emotion, emo_alpha_in, tts if args.version == "2.5" else None
+                    emo_vec,
+                    seg_type,
+                    emotion,
+                    emo_alpha_in,
+                    tts if args.version == "2.5" else None,
+                    chunk_text=clean_text,
                 )
                 mode_tag = f"vec:{emotion}({sum(eff_vec):.2f})" if eff_vec is not None else "natural"
+        else:
+            eff_vec, eff_alpha = _prepare_emo_vector(
+                emo_vec,
+                seg_type,
+                emotion,
+                emo_alpha_in,
+                tts if args.version == "2.5" else None,
+                chunk_text=clean_text,
+            )
+            if eff_vec is not None:
+                mode_tag = f"punct({sum(eff_vec):.2f})"
 
         parent_meta = {
             "seg_id": seg_id,
@@ -491,41 +551,82 @@ def main():
             "input_hash": str(task.get("input_hash", "")),
         }
 
-        tok_segs: list = []
+        chunk_entries: list[tuple[torch.Tensor, int, list[float] | None, float, int]] = []
+        use_per_chunk_emo = not (args.version == "2.5" and args.use_qwen_emo and getattr(tts, "qwen_emo", None) is not None)
         if accel_engine is not None and emo_wav is None:
             try:
-                tok_segs = accel_engine.tokenize_text(infer_text, lang="ZH")
+                if accel_cfg.enable_chunk_flattening:
+                    p_chunks = split_prosody_chunks(prosody_text, seg_type=seg_type, max_chars=72)
+                else:
+                    p_chunks = [(prosody_text, 0)]
+                if not p_chunks:
+                    p_chunks = [(prosody_text, 0)]
+
+                for c_txt, c_pause_ms in p_chunks:
+                    c_infer = _apply_pinyin_notes_v25(c_txt, task.get("pinyin_notes"))
+                    c_infer = apply_pronunciation_guards(c_infer, book_pron_rules)
+                    sub_toks = accel_engine.tokenize_text(c_infer, lang="ZH")
+                    if use_per_chunk_emo:
+                        c_vec, c_alpha = _prepare_emo_vector(
+                            emo_vec,
+                            seg_type,
+                            emotion,
+                            emo_alpha_in,
+                            tts,
+                            chunk_text=c_txt,
+                        )
+                    else:
+                        c_vec, c_alpha = eff_vec, eff_alpha
+                    for s_i, s_tok in enumerate(sub_toks):
+                        p_ms = 105 if s_i < len(sub_toks) - 1 else c_pause_ms
+                        chunk_entries.append((s_tok, p_ms, c_vec, c_alpha, len(c_txt)))
             except Exception as te:
                 print(f"[TTSWorker] Tokenize fallback B=1 seg={seg_id}: {te}", flush=True)
+                chunk_entries = []
 
-        if len(tok_segs) == 1:
-            t0_tok = tok_segs[0]
+        if len(chunk_entries) == 1:
+            t0_tok, _, c_vec, c_alpha, c_len = chunk_entries[0]
+            if c_vec is not None and parent_meta["mode_tag"] == "natural":
+                parent_meta["mode_tag"] = f"punct({sum(c_vec):.2f})"
             prepared_items.append(
                 {
                     **parent_meta,
                     "parent_meta": parent_meta,
+                    "char_len": c_len,
+                    "emo_vector": c_vec,
+                    "emo_alpha": c_alpha,
                     "tokens": t0_tok,
                     "tok_len": int(t0_tok.shape[1]),
                     "batch_eligible": True,
                     "is_flattened_chunk": False,
                     "chunk_idx": 0,
                     "chunk_total": 1,
+                    "pause_after_ms": 0,
                     "apply_fade": True,
                 }
             )
-        elif len(tok_segs) > 1 and accel_engine is not None and accel_cfg.enable_chunk_flattening:
-            # Flatten long multi-chunk sentence into batch-eligible chunks (stitched with 200ms silence + single fade!)
-            for c_i, c_tok in enumerate(tok_segs):
+        elif len(chunk_entries) > 1 and accel_engine is not None and accel_cfg.enable_chunk_flattening:
+            # Flatten semantic prosody chunks into batch-eligible units (stitched with exact punctuation pauses!)
+            if parent_meta["mode_tag"] == "natural":
+                for _, _, cv, _, _ in chunk_entries:
+                    if cv is not None:
+                        parent_meta["mode_tag"] = f"punct({sum(cv):.2f})"
+                        break
+            for c_i, (c_tok, p_ms, c_vec, c_alpha, c_len) in enumerate(chunk_entries):
                 prepared_items.append(
                     {
                         **parent_meta,
                         "parent_meta": parent_meta,
+                        "char_len": c_len,
+                        "emo_vector": c_vec,
+                        "emo_alpha": c_alpha,
                         "tokens": c_tok,
                         "tok_len": int(c_tok.shape[1]),
                         "batch_eligible": True,
                         "is_flattened_chunk": True,
                         "chunk_idx": c_i,
-                        "chunk_total": len(tok_segs),
+                        "chunk_total": len(chunk_entries),
+                        "pause_after_ms": p_ms,
                         "apply_fade": False,
                     }
                 )
@@ -540,6 +641,7 @@ def main():
                     "is_flattened_chunk": False,
                     "chunk_idx": 0,
                     "chunk_total": 1,
+                    "pause_after_ms": 0,
                     "apply_fade": True,
                 }
             )
@@ -687,6 +789,13 @@ def main():
                     )
                 gen_s = time.perf_counter() - t1
                 gen_s_total += gen_s
+                if os.path.isfile(out_wav):
+                    try:
+                        w_data, w_sr = sf.read(out_wav, dtype="float32")
+                        w_soft = soften_output_breaths(w_data, sr=w_sr, gain_db=-14.0)
+                        sf.write(out_wav, w_soft, w_sr, subtype="PCM_16")
+                    except Exception:
+                        pass
                 good, dur, rms, reason = _check_wav(out_wav, clean_text)
                 if good:
                     ok = True
@@ -710,8 +819,14 @@ def main():
             batch_tag="B=1",
         )
 
-    def _save_and_qc_async(wav_tensor: torch.Tensor, sr: int, item: dict) -> tuple[bool, float, float, str]:
+    def _save_and_qc_async(
+        wav_tensor: torch.Tensor, sr: int, item: dict, soften_single: bool = False
+    ) -> tuple[bool, float, float, str]:
         assert accel_engine is not None
+        if soften_single:
+            arr = wav_tensor.squeeze(0).detach().cpu().numpy().astype(np.float32) / 32767.0
+            arr = soften_output_breaths(arr, sr=sr, gain_db=-14.0)
+            wav_tensor = torch.from_numpy(np.clip(arr * 32767.0, -32767.0, 32767.0)).unsqueeze(0)
         accel_engine.save_wav_tensor(wav_tensor, item["out_wav"], sr)
         return _check_wav(item["out_wav"], item["clean_text"])
 
@@ -852,7 +967,7 @@ def main():
                     sr = int(b_out["sampling_rate"])
 
                     if int(item.get("chunk_total", 1)) <= 1:
-                        fut = io_pool.submit(_save_and_qc_async, b_out["wav"], sr, p_meta)
+                        fut = io_pool.submit(_save_and_qc_async, b_out["wav"], sr, p_meta, True)
                         pending_io.append((p_meta, gen_s, b_tag, fut))
                     else:
                         st = parent_chunks.setdefault(
@@ -861,18 +976,27 @@ def main():
                                 "parent": p_meta,
                                 "total": int(item["chunk_total"]),
                                 "wavs": {},
+                                "pauses": {},
                                 "gen_s": 0.0,
                                 "sr": sr,
                                 "b_tag": b_tag,
                             },
                         )
                         st["wavs"][int(item["chunk_idx"])] = b_out["wav"]
+                        st["pauses"][int(item["chunk_idx"])] = int(item.get("pause_after_ms", 200))
                         st["gen_s"] += gen_s
                         st["b_tag"] = f"flat{st['total']}:{b_tag}"
                         if len(st["wavs"]) >= st["total"]:
                             ordered = [st["wavs"][k] for k in range(st["total"])]
-                            stitched = accel_engine.stitch_chunk_wavs(ordered, sampling_rate=st["sr"])
-                            fut = io_pool.submit(_save_and_qc_async, stitched, st["sr"], p_meta)
+                            ordered_pauses = [st["pauses"].get(k, 200) for k in range(st["total"] - 1)]
+                            stitched = accel_engine.stitch_chunk_wavs(
+                                ordered,
+                                sampling_rate=st["sr"],
+                                pauses_ms=ordered_pauses,
+                                trim_edges=True,
+                                soften_breaths=True,
+                            )
+                            fut = io_pool.submit(_save_and_qc_async, stitched, st["sr"], p_meta, False)
                             pending_io.append((p_meta, st["gen_s"], st["b_tag"], fut))
                             del parent_chunks[sid]
             except Exception as be:

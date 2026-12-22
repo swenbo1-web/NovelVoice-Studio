@@ -363,6 +363,7 @@ class LosslessIndexTTS25Engine:
         if self.cfg.enable_kv_cache_opt or self.cfg.enable_cuda_graph:
             self._install_gpt_hooks()
 
+        self._install_prepare_inputs_bang_fix()
         self._install_s2mel_hooks()
         self._installed = True
 
@@ -372,6 +373,9 @@ class LosslessIndexTTS25Engine:
         if "matmul_tf32" in self._orig and torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = self._orig["matmul_tf32"]
             torch.backends.cudnn.allow_tf32 = self._orig["cudnn_tf32"]
+
+        if "prepare_gpt_inputs" in self._orig:
+            self.tts.gpt.prepare_gpt_inputs = self._orig["prepare_gpt_inputs"]
 
         inf_model = self.tts.gpt.inference_model
         if "prepare_inputs_for_generation" in self._orig:
@@ -690,6 +694,69 @@ class LosslessIndexTTS25Engine:
         inf_model._reorder_cache = staticmethod(_fast_reorder_cache)
         inf_model.generate = types.MethodType(_wrapped_generate, inf_model)
 
+    def _install_prepare_inputs_bang_fix(self) -> None:
+        """Fix upstream IndexTTS-2.5 bug where '!' (tiktoken id=0 == start_text_token) is silently deleted!
+
+        `front.py` maps Chinese '！' -> ASCII '!', whose tiktoken ID is 0. Upstream `prepare_gpt_inputs`
+        filters `(text_inputs != stop_text_token) & (text_inputs != start_text_token)`, wiping out
+        every exclamation mark in the text. Stripping ONLY right-padding `stop_text_token` (1) preserves
+        100% of '!' tokens and restores genuine exclamatory intonation & pauses!
+        """
+        gpt = self.tts.gpt
+        if not hasattr(gpt, "prepare_gpt_inputs"):
+            return
+        self._orig["prepare_gpt_inputs"] = gpt.prepare_gpt_inputs
+
+        def _fixed_prepare_gpt_inputs(
+            self_g,
+            conditional_latents: torch.Tensor,
+            text_inputs: torch.Tensor,
+            langs: torch.Tensor = None,
+        ):
+            b, L = text_inputs.shape[:2]
+            device = text_inputs.device
+            single_cond = conditional_latents.ndim == 3 and conditional_latents.shape[0] == 1
+            if not single_cond:
+                assert conditional_latents.shape[0] == b, f"batch size mismatch: {conditional_latents.shape[0]} vs {b}"
+            batched_mel_emb = []
+            attention_masks = []
+            target_len = conditional_latents.shape[1] + L + 2
+            for i in range(b):
+                # Strip ONLY stop_text_token (1) right-padding; preserve token 0 ('!')!
+                valid_mask = text_inputs[i] != self_g.stop_text_token
+                text_input = text_inputs[i][valid_mask]
+                text_input = F.pad(text_input, (1, 0), value=self_g.start_text_token)
+                text_input = F.pad(text_input, (0, 1), value=self_g.stop_text_token)
+                text_input_pos = torch.arange(0, text_input.size(-1), device=device)
+                text_emb = self_g.text_embedding(text_input) + self_g.text_pos_embedding.emb(text_input_pos)
+                if langs is not None and self_g.spk_cond_mode == "campplus":
+                    text_emb += self_g.lang_embedding(langs[i])
+                conds_text_emb = [
+                    conditional_latents.squeeze(0) if single_cond else conditional_latents[i],
+                    text_emb,
+                ]
+                attention_mask = torch.ones(target_len + 1, dtype=torch.long, device=device)
+                padding: int = L + 2 - text_input.size(-1)
+                if padding > 0:
+                    pad = torch.zeros((padding, conditional_latents.size(-1)), dtype=text_emb.dtype, device=device)
+                    conds_text_emb.insert(0, pad)
+                    attention_mask[:padding] = 0
+                mel_emb = torch.cat(conds_text_emb)
+                assert mel_emb.shape[0] == target_len, f"mel_emb.shape: {mel_emb.shape}, target_len: {target_len}"
+                batched_mel_emb.append(mel_emb)
+                attention_masks.append(attention_mask)
+            batched_mel_emb = torch.stack(batched_mel_emb, dim=0)
+            attention_mask = torch.stack(attention_masks, dim=0)
+            fake_inputs = torch.ones(
+                (batched_mel_emb.shape[0], batched_mel_emb.shape[1] + 1),
+                dtype=torch.long,
+                device=device,
+            )
+            fake_inputs[:, -1] = self_g.start_mel_token
+            return fake_inputs, batched_mel_emb, attention_mask
+
+        gpt.prepare_gpt_inputs = types.MethodType(_fixed_prepare_gpt_inputs, gpt)
+
     def _install_s2mel_hooks(self) -> None:
         from indextts.s2mel.modules.commons import sequence_mask
 
@@ -886,9 +953,9 @@ class LosslessIndexTTS25Engine:
         self,
         items: list[dict[str, Any]],
         *,
-        temperature: float = 0.55,
-        top_p: float = 0.70,
-        top_k: int = 20,
+        temperature: float = 0.66,
+        top_p: float = 0.76,
+        top_k: int = 25,
         repetition_penalty: float = 8.0,
         num_beams: int = 3,
         max_mel_tokens: int = 1500,
@@ -1127,20 +1194,36 @@ class LosslessIndexTTS25Engine:
         chunk_wavs: list[torch.Tensor],
         sampling_rate: int = 22050,
         interval_silence_ms: int = 200,
+        pauses_ms: list[int] | None = None,
+        trim_edges: bool = True,
+        soften_breaths: bool = True,
     ) -> torch.Tensor:
-        """Stitch multi-chunk WAVs identically to IndexTTS2.infer_generator (200ms silence + single fade)."""
-        from indextts.utils.common import fade_out_tail
+        """Stitch multi-chunk WAVs seamlessly with trimmed raw silence and exact punctuation-aware pauses.
 
-        if len(chunk_wavs) == 1:
-            return fade_out_tail(chunk_wavs[0], sampling_rate)
-        sil = torch.zeros((1, int(sampling_rate * interval_silence_ms / 1000)), dtype=chunk_wavs[0].dtype)
-        parts: list[torch.Tensor] = []
+        Eliminates 500-650ms dead-air 'page-flip' gaps when long sentences split on commas (~105ms),
+        while preserving crisp 260-300ms pauses after '！' / '？' and applying gentle breath softening.
+        """
+        import numpy as np
+        from indextts.utils.common import fade_out_tail
+        from voice_cleaner import soften_output_breaths, trim_chunk_edges
+
+        parts_np: list[np.ndarray] = []
+        n = len(chunk_wavs)
         for idx, w in enumerate(chunk_wavs):
-            parts.append(w)
-            if idx < len(chunk_wavs) - 1:
-                parts.append(sil)
-        full = torch.cat(parts, dim=1)
-        return fade_out_tail(full, sampling_rate)
+            arr = w.squeeze(0).detach().cpu().numpy().astype(np.float32) / 32767.0
+            if trim_edges and n > 1:
+                arr = trim_chunk_edges(arr, sr=sampling_rate, thresh_db=-40.0, pad_ms=18)
+            parts_np.append(arr)
+            if idx < n - 1:
+                p_ms = int(pauses_ms[idx]) if (pauses_ms is not None and idx < len(pauses_ms)) else interval_silence_ms
+                if p_ms > 0:
+                    parts_np.append(np.zeros(int(sampling_rate * p_ms / 1000), dtype=np.float32))
+
+        full_np = np.concatenate(parts_np) if parts_np else np.zeros(1, dtype=np.float32)
+        if soften_breaths:
+            full_np = soften_output_breaths(full_np, sr=sampling_rate, gain_db=-14.0)
+        full_t = torch.from_numpy(np.clip(full_np * 32767.0, -32767.0, 32767.0)).unsqueeze(0)
+        return fade_out_tail(full_t, sampling_rate)
 
     def save_wav_tensor(self, wav_tensor: torch.Tensor, output_path: str, sampling_rate: int = 22050) -> None:
         from indextts.utils.common import save_pcm_wav

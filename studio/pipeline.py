@@ -97,7 +97,7 @@ WORKER_NOISE_PATTERNS = (
     "not the owner of the model architecture",
 )
 _FP_CACHE: dict[tuple[str, int, int], str] = {}
-INPUT_HASH_SCHEMA_VER = "scene-clean-v4"
+INPUT_HASH_SCHEMA_VER = "prosody-clean-v5"
 
 
 def _is_worker_noise(line: str) -> bool:

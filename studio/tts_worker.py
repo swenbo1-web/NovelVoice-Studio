@@ -91,8 +91,11 @@ def _resolve_emo_bank_wav(emo_bank_dir: str, emotion: str) -> str | None:
     return None
 
 
-_RESTRAINED_EMOTIONS = {"冷峻", "急促", "轻嘲", "微怒", "低落", "温柔", "微喜"}
-_CLIMAX_EMOTIONS = {"愤怒", "悲伤", "开心", "惊讶", "害怕", "厌恶", "讽刺"}
+_HIGH_SENS_DAILY = {"微怒", "急促"}
+_GENTLE_DAILY = {"冷峻", "轻嘲", "低落", "温柔", "微喜"}
+_HIGH_SENS_CLIMAX = {"愤怒", "悲伤", "害怕"}
+_GENTLE_CLIMAX = {"讽刺", "惊讶", "厌恶", "开心"}
+_DEFAULT_EMO_BIAS = [0.9375, 0.875, 1.0, 1.0, 0.9375, 0.9375, 0.6875, 0.5625]
 
 
 def _prepare_emo_vector(
@@ -102,17 +105,21 @@ def _prepare_emo_vector(
     emo_alpha: float,
     tts_obj=None,
     chunk_text: str = "",
+    intensity: float = 0.22,
+    emo_gain: float = 1.0,
 ) -> tuple[list[float] | None, float]:
-    """Calibrate single-axis emotion vectors into balanced Goldilocks ranges (expressive yet low-breath).
+    """Calibrate single-axis emotion vectors directly in POST-BIAS space (M+H Hybrid + Per-Chunk Arc).
 
-    - Fixes legacy `冷峻` calm-washout (`vec[7] > 0.03`) in already-parsed DB rows without LLM re-parse.
-    - Keeps daily dialogue emotions in `[0.18, 0.24]` and climax emotions in `[0.24, 0.31]` (pre-bias),
-      avoiding both flat monotone delivery AND theatrical gasping inhales.
-    - Adds subtle punctuation micro-hints (`？` / `！`) ONLY for pure-calm dialogue/monologue chunks.
-    - Keeps narrator calm (`平静 -> None`, emotional narration `<= 0.16`).
+    - Daily gentle-slope axes (`冷峻/轻嘲/低落/温柔/微喜`): `[0.28, 0.33]` (peak cap `0.37`) for vivid acting.
+    - Daily high-sensitivity axes (`微怒/急促`): `[0.26, 0.30]` (peak cap `0.34`) for crisp tension.
+    - Climax axes (`愤怒/悲伤/害怕` cap `0.35`, `讽刺/惊讶/厌恶/开心` cap `0.37`): strong yet zero shrillness.
+    - Per-chunk dynamic arc ("句内收放"): short `！`/`？` (`<=20ch`) ×1.18, medium `！`/`？` ×1.07, long (`>46ch`) ×0.88.
+    - Pure-calm dialogue `？`/`！` chunks receive subtle punctuation micro-hints (`0.14–0.15`).
+    - Narrator stays grounded (`平静 -> None`, emotional atmosphere `<= 0.16`).
     """
     is_dlg = seg_type in ("dialogue", "monologue")
     ct = (chunk_text or "").strip()
+    gain = max(0.5, min(1.35, float(emo_gain)))
 
     has_vec = isinstance(raw_vec, list) and len(raw_vec) == 8
     vec = [max(0.0, float(x)) for x in raw_vec] if has_vec else [0.0] * 8
@@ -121,49 +128,73 @@ def _prepare_emo_vector(
     if emotion == "平静" or raw_sum < 0.03 or sum(vec[:7]) < 0.01:
         if is_dlg and ct:
             if ct.endswith(("？", "?")):
-                vec = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.0]
-            elif ct.endswith(("！", "!")):
-                vec = [0.0, 0.11, 0.0, 0.0, 0.0, 0.0, 0.06, 0.0]
-            else:
-                return None, 1.0
-        else:
-            return None, 1.0
-    else:
-        # Repair legacy `冷峻` calm-washout ([0,0,0,0,0,0.45,0,0.55]) cleanly
-        if emotion == "冷峻" and vec[7] > 0.03:
-            base_mag = max(0.20, raw_sum)
-            vec = [0.0, 0.0, 0.0, 0.0, 0.40 * base_mag, 0.60 * base_mag, 0.0, 0.0]
-
-        if is_dlg:
-            if emotion in _CLIMAX_EMOTIONS:
-                lo, hi = 0.24, 0.31
-            elif emotion in _RESTRAINED_EMOTIONS:
-                lo, hi = 0.18, 0.24
-            else:
-                lo, hi = 0.18, 0.26
-            total = sum(vec)
-            if total > 1e-6:
-                target = max(lo, min(hi, total))
-                if abs(target - total) > 1e-4:
-                    scale = target / total
-                    vec = [x * scale for x in vec]
-        else:
-            cap = 0.16
-            total = sum(vec)
-            if total > cap:
-                scale = cap / total
-                vec = [x * scale for x in vec]
-
-        # Respect explicit attenuation when caller passes emo_alpha < 1.0
-        if 0.0 < emo_alpha < 1.0:
-            vec = [x * emo_alpha for x in vec]
-
-    if tts_obj is not None and hasattr(tts_obj, "normalize_emo_vec"):
-        vec = tts_obj.normalize_emo_vec(vec, apply_bias=True)
-    vec = [round(max(0.0, float(x)), 4) for x in vec]
-    if sum(vec) < 0.025 or sum(vec[:7]) < 0.008:
+                w = min(0.22, 0.15 * gain)
+                return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, round(w, 4), 0.0], 1.0
+            if ct.endswith(("！", "!")):
+                w = min(0.20, 0.14 * gain)
+                return [0.0, round(w * 0.68, 4), 0.0, 0.0, 0.0, 0.0, round(w * 0.32, 4), 0.0], 1.0
         return None, 1.0
-    return vec, 1.0
+
+    # Repair legacy `冷峻` calm-washout ([0,0,0,0,0,0.45,0,0.55]) cleanly
+    if emotion == "冷峻" and vec[7] > 0.03:
+        vec = [0.0, 0.0, 0.0, 0.0, 0.40, 0.60, 0.0, 0.0]
+
+    # Apply IndexTTS-2.5 bias FIRST so target weight equals the EXACT post-bias effective weight!
+    if tts_obj is not None and hasattr(tts_obj, "normalize_emo_vec"):
+        biased = [max(0.0, float(x)) for x in tts_obj.normalize_emo_vec(vec, apply_bias=True)]
+    else:
+        biased = [max(0.0, float(v) * b) for v, b in zip(vec, _DEFAULT_EMO_BIAS)]
+    b_sum = sum(biased)
+    if b_sum < 1e-6:
+        return None, 1.0
+    unit = [x / b_sum for x in biased]
+
+    if is_dlg:
+        if emotion in _HIGH_SENS_CLIMAX:
+            lo, hi, cap = 0.29, 0.32, 0.35
+        elif emotion in _GENTLE_CLIMAX:
+            lo, hi, cap = 0.30, 0.34, 0.37
+        elif emotion in _HIGH_SENS_DAILY:
+            lo, hi, cap = 0.26, 0.30, 0.34
+        else:
+            lo, hi, cap = 0.28, 0.33, 0.37
+
+        # Map LLM intensity (either 0.12..0.36 compact scale or 0.45..0.90 legacy scale) cleanly into [lo, hi]
+        inten = float(intensity)
+        norm_int = (
+            max(0.0, min(1.0, (inten - 0.12) / 0.24))
+            if inten <= 0.40
+            else max(0.0, min(1.0, (inten - 0.45) / 0.45))
+        )
+        base_w = lo + (hi - lo) * norm_int
+
+        # Per-chunk dynamic arc ("起势有锋芒、长句有收势")
+        clen = len(ct)
+        ends_strong = ct.endswith(("！", "!", "？", "?"))
+        if ends_strong and clen <= 20:
+            w = min(cap, base_w * 1.18)
+        elif ends_strong and clen <= 36:
+            w = min(cap, base_w * 1.07)
+        elif clen > 46:
+            w = max(lo * 0.88, base_w * 0.88)
+        else:
+            w = base_w
+
+        # Apply user-configurable emo_gain with hard distortion-free ceiling
+        hard_cap = min(0.45, cap * max(1.0, gain))
+        w = min(hard_cap, w * gain)
+    else:
+        # Narrator: calm, grounded backdrop
+        w = min(0.16 * gain, max(0.08, b_sum) * gain)
+
+    # Respect explicit attenuation when caller passes emo_alpha < 1.0
+    if 0.0 < emo_alpha < 1.0:
+        w *= emo_alpha
+
+    out_vec = [round(max(0.0, x * w), 4) for x in unit]
+    if sum(out_vec) < 0.025 or sum(out_vec[:7]) < 0.008:
+        return None, 1.0
+    return out_vec, 1.0
 
 
 def _compute_duration_factor(seg_type: str, emotion: str, explicit: float | None = None) -> float:
@@ -172,10 +203,14 @@ def _compute_duration_factor(seg_type: str, emotion: str, explicit: float | None
     if seg_type == "monologue":
         return 1.02
     if seg_type == "dialogue":
-        if emotion in ("急促", "愤怒"):
-            return 0.97
-        if emotion in ("低落", "悲伤", "温柔"):
-            return 1.02
+        if emotion in ("愤怒", "急促"):
+            return 0.94
+        if emotion in ("微怒", "讽刺"):
+            return 0.96
+        if emotion in ("轻嘲", "开心", "惊讶"):
+            return 0.98
+        if emotion in ("悲伤", "低落", "温柔"):
+            return 1.04
     return 1.0
 
 
@@ -224,6 +259,7 @@ def main():
     parser.add_argument("--top-k", type=int, default=25)
     parser.add_argument("--repetition-penalty", type=float, default=8.0)
     parser.add_argument("--num-beams", type=int, default=3)
+    parser.add_argument("--emo-gain", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=6)
     parser.add_argument("--cfm-chunk-size", type=int, default=4)
     parser.add_argument("--chapter-window", type=int, default=5)
@@ -521,6 +557,8 @@ def main():
                     emo_alpha_in,
                     tts if args.version == "2.5" else None,
                     chunk_text=clean_text,
+                    intensity=intensity,
+                    emo_gain=args.emo_gain,
                 )
                 mode_tag = f"vec:{emotion}({sum(eff_vec):.2f})" if eff_vec is not None else "natural"
         else:
@@ -531,6 +569,8 @@ def main():
                 emo_alpha_in,
                 tts if args.version == "2.5" else None,
                 chunk_text=clean_text,
+                intensity=intensity,
+                emo_gain=args.emo_gain,
             )
             if eff_vec is not None:
                 mode_tag = f"punct({sum(eff_vec):.2f})"
@@ -574,6 +614,8 @@ def main():
                             emo_alpha_in,
                             tts,
                             chunk_text=c_txt,
+                            intensity=intensity,
+                            emo_gain=args.emo_gain,
                         )
                     else:
                         c_vec, c_alpha = eff_vec, eff_alpha

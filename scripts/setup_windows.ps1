@@ -198,6 +198,7 @@ if ($OverwriteConfig -or -not (Test-Path $cfgPath)) {
             top_k = 25
             repetition_penalty = 8.0
             num_beams = 3
+            emo_gain = 1.0
             batch_size = 6
             cfm_chunk_size = 4
             chapter_window = 5

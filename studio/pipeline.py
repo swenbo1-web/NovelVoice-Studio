@@ -35,6 +35,7 @@ from .config import (
     INDEXTTS_CHUNK_FLATTENING,
     INDEXTTS_CROSS_SPEAKER_GPT,
     INDEXTTS_CUDA_GRAPH,
+    INDEXTTS_EMO_GAIN,
     INDEXTTS_KV_CACHE_OPT,
     INDEXTTS_KV_GRAPH_CAP,
     INDEXTTS_MAX_BATCH_CHARS,
@@ -97,7 +98,7 @@ WORKER_NOISE_PATTERNS = (
     "not the owner of the model architecture",
 )
 _FP_CACHE: dict[tuple[str, int, int], str] = {}
-INPUT_HASH_SCHEMA_VER = "prosody-clean-v5"
+INPUT_HASH_SCHEMA_VER = "prosody-hybrid-v6"
 
 
 def _is_worker_noise(line: str) -> bool:
@@ -154,6 +155,7 @@ def _compute_segment_input_hash(
         "top_k": INDEXTTS_TOP_K,
         "repetition_penalty": INDEXTTS_REPETITION_PENALTY,
         "num_beams": INDEXTTS_NUM_BEAMS,
+        "emo_gain": INDEXTTS_EMO_GAIN,
         "spk_fp": _file_fingerprint(spk_wav),
         "use_qwen_emo": bool(use_qwen_emo),
         "emo_bank_on": bool(use_emo_bank),
@@ -560,6 +562,8 @@ def _synth_segments_streaming(
                 str(INDEXTTS_REPETITION_PENALTY),
                 "--num-beams",
                 str(INDEXTTS_NUM_BEAMS),
+                "--emo-gain",
+                str(INDEXTTS_EMO_GAIN),
                 "--batch-size",
                 str(INDEXTTS_BATCH_SIZE),
                 "--cfm-chunk-size",

@@ -216,16 +216,16 @@ COMPACT_SYSTEM_PROMPT = """你是中文都市有声书「场景优先」剧本�
 
 SC|起始行-结束行|场景环境与气氛|人物关系与冲突|叙事基调
 NC|标准角色名|m或f|别名1/别名2(无则留空)|20~35字现代都市声线描述
-S|行号整数|n或d或m|说话人|情绪码|强度0.0~0.34|简短潜台词(6~12字,平静过渡留空)
+S|行号整数|n或d或m|说话人|情绪码|强度0.0~0.34
 
 示例：
 SC|0-18|午后安静的别墅客厅|三年契约婚姻到期，夫妻体面谈离婚|克制冷淡
 SC|19-35|街道转角车旁|男主急着上车避开熟人，对话短暂利落|紧绷利落
 NC|李明|m|小李|25岁阳光爽朗、略带俏皮的年轻都市男声，语速偏快
-S|0|n|旁白|平|0.0|
-S|1|d|林默|冷|0.20|冷静克制地提出离婚
-S|2|m|林默|轻嘲|0.19|自嘲式内心反问
-S|20|d|苏清|急|0.21|压低声音催促上车
+S|0|n|旁白|平|0.0
+S|1|d|林默|冷|0.20
+S|2|m|林默|轻嘲|0.19
+S|20|d|苏清|急|0.21
 
 铁律：
 1. SC（场景划分，必须输出！）：按地点/时间/气氛/人物关系变化将整段划分为 2~6 个连续场景（若整段确实只有单一场景也要输出 1 条 SC），行号范围需无缝覆盖 0~末行。
@@ -439,8 +439,10 @@ def merge_safe_short_narrations(segments: list[dict[str, Any]], max_merged_chars
 
 
 def _format_char_table(chars: list[dict[str, Any]]) -> str:
+    # Keep strictly stable id-ascending append-only ordering to maximize Strata KV prefix-cache hit rate!
+    ordered = sorted(chars, key=lambda c: int(c.get("id", 0) or 0))
     lines = []
-    for c in chars[:60]:
+    for c in ordered[:60]:
         g = "m" if c.get("gender") == "male" else ("f" if c.get("gender") == "female" else "?")
         aliases = "/".join(a for a in c.get("aliases", []) if a)
         alias_str = f",{aliases}" if aliases else ""

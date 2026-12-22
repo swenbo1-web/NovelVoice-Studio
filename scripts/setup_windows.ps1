@@ -120,8 +120,11 @@ if (-not $SkipIndexTTS) {
         } finally {
             Pop-Location
         }
+        & $uvBin pip install --python $indexPy pypinyin pypinyin-dict
+        if ($LASTEXITCODE -ne 0) { throw "Failed to install pypinyin into index-tts venv" }
     } else {
-        Write-Host "[3/4] repos\index-tts\.venv already exists, skipping sync." -ForegroundColor Green
+        Write-Host "[3/4] repos\index-tts\.venv already exists, ensuring pypinyin is installed..." -ForegroundColor Green
+        & $uvBin pip install --python $indexPy pypinyin pypinyin-dict
     }
 } else {
     Write-Host "[3/4] Skipping IndexTTS repo setup (-SkipIndexTTS)." -ForegroundColor DarkGray

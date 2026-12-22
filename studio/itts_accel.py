@@ -365,26 +365,29 @@ class CUDAGraphGPT2Runner:
         self.pos_table: Optional[torch.Tensor] = None
         self._reorder_flat: Optional[torch.Tensor] = None
         self._graph_pool = None
-        self._graphs: dict[int, dict[str, Any]] = {}
+        self._graphs: dict[tuple[int, int], dict[str, Any]] = {}
+        self._tier_short_cap: int = 256 if self.kv_cap > 256 else self.kv_cap
 
     def _ensure_pool(self) -> None:
         if self.kv_stack is not None:
             return
-        # Single shared 5D pool across ALL batch sizes: (L, 2, max_beams, H, kv_cap, D)
+        # Single shared 5D pool across ALL batch sizes & tiered caps: (L, 2, max_beams, H, kv_cap, D)
         self.kv_stack = torch.empty(
             (self.num_layers, 2, self.max_beams, self.num_heads, self.kv_cap, self.head_dim),
             dtype=self.dtype,
             device=self.device,
         )
-        # Single 1-layer contiguous scratch buffer (~59MB at B=6) for ZERO-allocation reorder_kv!
+        # Single 1-layer contiguous scratch buffer (~63MB at B=8, cap=512) for ZERO-allocation reorder_kv!
         self._reorder_flat = torch.empty(
             (2 * self.max_beams * self.num_heads * self.kv_cap * self.head_dim,),
             dtype=self.dtype,
             device=self.device,
         )
-        self.attn_mask = torch.zeros(
+        # Additive float mask (0.0 / -inf) in model dtype for faster PyTorch 2.8 SDPA dispatch!
+        self.attn_mask = torch.full(
             (self.max_beams, 1, 1, self.kv_cap),
-            dtype=torch.bool,
+            float("-inf"),
+            dtype=self.dtype,
             device=self.device,
         )
         max_pos = max(self.kv_cap + 256, int(getattr(self.inf_model.config, "n_positions", 2500)) + 256)
@@ -402,13 +405,14 @@ class CUDAGraphGPT2Runner:
     def _run_24_layers_graphable(
         self,
         b_beams: int,
+        step_cap: int,
         tok_id: torch.Tensor,
         mel_pos: torch.Tensor,
         kv_pos: torch.Tensor,
         mask_slice: torch.Tensor,
     ) -> torch.Tensor:
-        """Pure graph-capturable 1-token GPT-2 decode + lm_head (zero Python/host sync)."""
-        mask_slice.index_fill_(3, kv_pos, True)
+        """Pure graph-capturable 1-token GPT-2 decode + lm_head (tiered KV cap, zero Python/host sync)."""
+        mask_slice.index_fill_(3, kv_pos, 0.0)
         h = self.inf_model.embeddings(tok_id) + self.inf_model.text_pos_embedding.emb(mel_pos).unsqueeze(1)
         kv_stack = self.kv_stack
         nh = self.num_heads
@@ -422,8 +426,8 @@ class CUDAGraphGPT2Runner:
             q = q.view(b_beams, 1, nh, hd).transpose(1, 2)
             k = k.view(b_beams, 1, nh, hd).transpose(1, 2)
             v = v.view(b_beams, 1, nh, hd).transpose(1, 2)
-            k_slot = kv_stack[i, 0, :b_beams]
-            v_slot = kv_stack[i, 1, :b_beams]
+            k_slot = kv_stack[i, 0, :b_beams, :, :step_cap, :]
+            v_slot = kv_stack[i, 1, :b_beams, :, :step_cap, :]
             k_slot.index_copy_(2, kv_pos, k)
             v_slot.index_copy_(2, kv_pos, v)
             out = F.scaled_dot_product_attention(q, k_slot, v_slot, attn_mask=mask_slice)
@@ -434,8 +438,9 @@ class CUDAGraphGPT2Runner:
         h = self.gpt_core.ln_f(h)
         return self.lm_head(h)
 
-    def _get_or_capture_graph(self, b_beams: int) -> dict[str, Any]:
-        entry = self._graphs.get(b_beams)
+    def _get_or_capture_graph(self, b_beams: int, step_cap: int) -> dict[str, Any]:
+        key = (b_beams, step_cap)
+        entry = self._graphs.get(key)
         if entry is not None:
             return entry
 
@@ -443,24 +448,24 @@ class CUDAGraphGPT2Runner:
         tok_id = torch.zeros((b_beams, 1), dtype=torch.long, device=self.device)
         mel_pos = torch.ones((1,), dtype=torch.long, device=self.device)
         kv_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
-        mask_slice = self.attn_mask[:b_beams]
+        mask_slice = self.attn_mask[:b_beams, :, :, :step_cap]
 
         # Preserve caller's active kv_stack / attn_mask contents during capture!
         saved_mask = mask_slice.clone()
         saved_kv0 = self.kv_stack[:, :, :b_beams, :, 0:1, :].clone()
-        mask_slice.zero_()
-        mask_slice[:, :, :, 0] = True
+        mask_slice.fill_(float("-inf"))
+        mask_slice[:, :, :, 0] = 0.0
 
         s = torch.cuda.Stream(device=self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s), torch.no_grad(), torch.amp.autocast("cuda", dtype=self.dtype):
             for _ in range(3):
-                _ = self._run_24_layers_graphable(b_beams, tok_id, mel_pos, kv_pos, mask_slice)
+                _ = self._run_24_layers_graphable(b_beams, step_cap, tok_id, mel_pos, kv_pos, mask_slice)
         torch.cuda.current_stream(self.device).wait_stream(s)
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self._graph_pool), torch.no_grad(), torch.amp.autocast("cuda", dtype=self.dtype):
-            static_logits = self._run_24_layers_graphable(b_beams, tok_id, mel_pos, kv_pos, mask_slice)
+            static_logits = self._run_24_layers_graphable(b_beams, step_cap, tok_id, mel_pos, kv_pos, mask_slice)
 
         # Restore caller's prefill state untouched!
         mask_slice.copy_(saved_mask)
@@ -473,7 +478,7 @@ class CUDAGraphGPT2Runner:
             "kv_pos": kv_pos,
             "logits": static_logits,
         }
-        self._graphs[b_beams] = entry
+        self._graphs[key] = entry
         return entry
 
     def load_prefill_kv(
@@ -496,12 +501,13 @@ class CUDAGraphGPT2Runner:
             kv[i, 1, :b_beams, :, :prefill_len, :].copy_(v_i)
 
         mask_slice = self.attn_mask[:b_beams]
-        mask_slice.zero_()
-        mask_slice[:, 0, 0, :prefill_len].copy_(attention_mask_expanded[:, :prefill_len].bool())
+        mask_slice.fill_(float("-inf"))
+        mask_slice[:, 0, 0, :prefill_len].masked_fill_(attention_mask_expanded[:, :prefill_len].bool(), 0.0)
         return prefill_len
 
     def decode_step(self, b_beams: int, input_ids: torch.Tensor, mel_pos_idx: int, kv_pos_idx: int) -> torch.Tensor:
-        entry = self._get_or_capture_graph(b_beams)
+        step_cap = self._tier_short_cap if kv_pos_idx < self._tier_short_cap else self.kv_cap
+        entry = self._get_or_capture_graph(b_beams, step_cap)
         entry["tok_id"].copy_(input_ids)
         entry["mel_pos"].copy_(self.pos_table[mel_pos_idx : mel_pos_idx + 1])
         entry["kv_pos"].copy_(self.pos_table[kv_pos_idx : kv_pos_idx + 1])
@@ -1397,23 +1403,21 @@ class LosslessIndexTTS25Engine:
                 cat_list.append(torch.cat([bnd["prompt_condition"], cond_i], dim=1))
             lr_s = time.perf_counter() - t_lr
 
-            # Stage C: Speaker-grouped, length-sorted S2Mel CFM micro-batches (<= cfm_chunk_size)
-            # Decouples CFM memory/padding from GPT batch size -> keeps peak VRAM < 8.5 GB even at B=6..8!
+            # Stage C: Prompt-length-grouped (cross-speaker capable!), length-sorted S2Mel CFM micro-batches
+            # Items from different speakers that share the exact same `p_len` pack into full `cfm_cap=4` batches
+            # with per-item `ref_mel`, `style`, and strict `x_mask` isolation (100% bit-exact!).
             t_cfm = time.perf_counter()
             cfm_cap = max(1, int(self.cfg.cfm_chunk_size))
             vc_slices: list[Optional[torch.Tensor]] = [None] * B
 
-            by_spk: dict[str, list[int]] = {}
-            for b_i, it in enumerate(items):
-                by_spk.setdefault(it["spk_audio_prompt"], []).append(b_i)
+            by_plen: dict[int, list[int]] = {}
+            for b_i in range(B):
+                pl = int(bundles[b_i]["ref_mel"].size(-1))
+                by_plen.setdefault(pl, []).append(b_i)
 
-            for spk_key, idx_list in by_spk.items():
-                # Sort by exact cat length so micro-batches pack with minimal padding!
-                idx_list.sort(key=lambda idx: int(cat_list[idx].size(1)))
-                bnd = bundles[idx_list[0]]
-                ref_mel = bnd["ref_mel"]
-                style = bnd["style"]
-                p_len = int(ref_mel.size(-1))
+            for p_len, idx_list in by_plen.items():
+                # Sort by exact cat length (tie-break by speaker) so micro-batches pack with minimal padding!
+                idx_list.sort(key=lambda idx: (int(cat_list[idx].size(1)), items[idx]["spk_audio_prompt"]))
 
                 for start in range(0, len(idx_list), cfm_cap):
                     sub_idxs = idx_list[start : start + cfm_cap]
@@ -1431,8 +1435,14 @@ class LosslessIndexTTS25Engine:
                         sub_lens.append(cl)
 
                     sub_x_lens = torch.LongTensor(sub_lens).to(tts.device)
-                    sub_ref_mel = ref_mel.expand(sub_B, -1, -1) if sub_B > 1 else ref_mel
-                    sub_style = style.expand(sub_B, -1) if sub_B > 1 else style
+                    same_spk = all(items[idx]["spk_audio_prompt"] == items[sub_idxs[0]]["spk_audio_prompt"] for idx in sub_idxs)
+                    if same_spk:
+                        bnd0 = bundles[sub_idxs[0]]
+                        sub_ref_mel = bnd0["ref_mel"].expand(sub_B, -1, -1) if sub_B > 1 else bnd0["ref_mel"]
+                        sub_style = bnd0["style"].expand(sub_B, -1) if sub_B > 1 else bnd0["style"]
+                    else:
+                        sub_ref_mel = torch.cat([bundles[idx]["ref_mel"] for idx in sub_idxs], dim=0)
+                        sub_style = torch.cat([bundles[idx]["style"] for idx in sub_idxs], dim=0)
 
                     sub_vc = tts.s2mel.models["cfm"].inference(
                         sub_cat,

@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>NovelVoice Studio · 离线多角色有声书工作台</title>
+<style>
+  :root {
+    --bg: #0f1115; --card: #171a21; --card2: #1f242d; --border: #2a303c;
+    --text: #e6e9ef; --muted: #8b95a7; --accent: #4f8cff; --green: #2ecc71;
+    --amber: #f5a623; --red: #ff5d5d; --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 24px; background: var(--card); border-bottom: 1px solid var(--border);
+  }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.4px; }
+  .lan-pill {
+    font-size: 13px; background: #1c2b44; border: 1px solid #2e4b7c; color: #9fc2ff;
+    padding: 6px 12px; border-radius: 999px;
+  }
+  nav {
+    display: flex; gap: 8px; padding: 12px 24px 0; border-bottom: 1px solid var(--border); background: var(--card);
+  }
+  nav button {
+    background: transparent; color: var(--muted); border: none; padding: 10px 16px; cursor: pointer;
+    font-size: 14px; border-bottom: 2px solid transparent; transition: all 0.15s;
+  }
+  nav button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  main { max-width: 1220px; margin: 20px auto; padding: 0 20px 60px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px; margin-bottom: 16px;
+  }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+  input, select, textarea {
+    background: var(--card2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 14px;
+  }
+  button.btn {
+    background: var(--accent); color: #fff; border: none; border-radius: 8px;
+    padding: 8px 14px; cursor: pointer; font-size: 14px; font-weight: 500;
+  }
+  button.btn.secondary { background: var(--card2); border: 1px solid var(--border); color: var(--text); }
+  button.btn.green { background: #1e9e5a; }
+  button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; display: inline-block; }
+  .b-done { background: #163826; color: #58e394; }
+  .b-pending { background: #262b35; color: var(--muted); }
+  .b-run { background: #1b2f4d; color: #7bb0ff; }
+  .b-pause { background: #3d3115; color: #f5c15d; }
+  .b-fail { background: #421d1d; color: #ff8585; }
+  button.btn.danger { background: #c0392b; color: #fff; }
+  pre.log {
+    background: #0a0c10; color: #9de2b3; padding: 12px; border-radius: 8px;
+    max-height: 280px; overflow: auto; font-size: 12px; line-height: 1.5; white-space: pre-wrap;
+  }
+  .seg-card {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; margin-bottom: 10px;
+  }
+  .seg-card.monologue { border-left: 3px solid #a98bff; }
+  .seg-card.dialogue { border-left: 3px solid #4f8cff; }
+  .seg-card.narrator { border-left: 3px solid #596578; }
+  .hidden { display: none; }
+  .muted { color: var(--muted); font-size: 13px; }
+  audio { height: 32px; width: 260px; max-width: 100%; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎧 NovelVoice Studio · 离线多角色有声书工作台</h1>
+  <div class="lan-pill" id="lanPill">安卓局域网同步地址：检测中…</div>
+</header>
+<nav>
+  <button class="active" data-tab="books">📚 书库与生产流水线</button>
+  <button data-tab="voices">🎙️ 角色音色库</button>
+  <button data-tab="script">📝 剧本与单句精修</button>
+</nav>
+
+<main>
+  <!-- TAB 1: Books & Pipeline -->
+  <section id="tab-books">
+    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <strong>导入小说（TXT / EPUB，自动识别 GB18030 / UTF-8）</strong>
+        <span class="muted">选定书籍后即可按章节范围分批制作并导出 .abk 书包</span>
+      </div>
+      <div class="row">
+        <input id="importPath" type="text" placeholder="本地路径，如 c:\Users\...\小说.txt" style="flex:1; min-width:260px;" />
+        <button class="btn" onclick="importByPath()">按路径导入</button>
+        <input id="importFile" type="file" accept=".txt,.epub" style="max-width:220px;" />
+        <button class="btn secondary" onclick="importByUpload()">上传导入</button>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <strong>书库</strong>
+        <table style="margin-top:10px;">
+          <thead><tr><th>书名 / 作者</th><th>章节</th><th>已解析</th><th>已配音</th><th></th></tr></thead>
+          <tbody id="booksBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <strong>批量生产 & 导出 .abk</strong>
+        <p class="muted" id="selectedBookInfo">请先从左侧选择一本书</p>
+        <div class="row" style="margin-bottom:12px;">
+          <label>起始章 <input id="startCh" type="number" value="1" min="1" style="width:76px;" /></label>
+          <label>结束章 <input id="endCh" type="number" value="1" min="1" style="width:76px;" /></label>
+          <label><input id="forceReparse" type="checkbox" /> 强制重解析</label>
+        </div>
+        <div class="row" style="margin-bottom:14px;">
+          <button class="btn" onclick="startProduce(true,true,true)">🚀 一键全流程生产</button>
+          <button class="btn secondary" onclick="startProduce(true,false,false)">仅解析剧本</button>
+          <button class="btn secondary" onclick="startProduce(false,true,true)">仅捏音色+合成</button>
+          <button class="btn danger" onclick="cancelActiveJob()">⏹ 暂停/停止</button>
+        </div>
+        <div class="muted" style="font-size:12px; margin-bottom:12px;">
+          支持逐章+逐句断点续传：暂停或重启后，直接填相同章节范围（不勾强制重解析）即可从断点继续；每合成完 1 章立即封装 .m4a，手机可随时局域网同步！
+        </div>
+        <div class="row">
+          <button class="btn green" onclick="exportAbk(true)">📦 导出全本(.abk)</button>
+          <button class="btn secondary" onclick="exportAbk(false)">➕ 导出选中范围增量音频包(.abk)</button>
+        </div>
+        <div id="exportResult" class="muted" style="margin-top:10px;"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <strong>任务日志（Strata → VoiceDesign → IndexTTS-2 → FFmpeg 串行独占显存）</strong>
+        <span id="jobStatus" class="badge b-pending">空闲</span>
+      </div>
+      <pre class="log" id="jobLog">暂无运行中的任务…</pre>
+    </div>
+  </section>
+
+  <!-- TAB 2: Character Voices -->
+  <section id="tab-voices" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <strong>全局跨书音色库（C:\tts\voice_library，支持真人干音上传复用）</strong>
+        <button class="btn secondary" onclick="loadVoiceLibrary()">刷新全局库</button>
+      </div>
+      <div class="row" style="margin-bottom:10px;">
+        <input id="libLabel" placeholder="音色名称（如：清冷御姐A）" style="width:170px;" />
+        <select id="libGender">
+          <option value="female">女声</option>
+          <option value="male">男声</option>
+          <option value="unknown">未知</option>
+        </select>
+        <input id="libDesc" placeholder="声线简述（可选）" style="width:220px;" />
+        <input id="libFile" type="file" accept=".wav,.mp3,.m4a,.flac,.ogg" />
+        <button class="btn ok" onclick="uploadToLibrary()">上传真人干音入库</button>
+      </div>
+      <div id="libList" class="muted">加载中…</div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:12px;">
+        <strong>本书角色音色库（6维声学提示词 + CAMPPlus 声纹防撞音 + 3选1抽卡）</strong>
+        <button class="btn secondary" onclick="loadCharacters()">刷新角色表</button>
+      </div>
+      <table>
+        <thead><tr><th>角色</th><th>性别/别名</th><th>声线描述（可编辑）</th><th>试听基准干声</th><th>操作</th></tr></thead>
+        <tbody id="charsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 3: Script & Segment Editor -->
+  <section id="tab-script" class="hidden">
+    <div class="card">
+      <div class="row">
+        <label>章节号 <input id="scriptCh" type="number" value="1" min="1" style="width:86px;" /></label>
+        <button class="btn" onclick="loadScript()">加载剧本</button>
+        <span class="muted">试听本章成品：</span>
+        <audio id="chapterAudio" controls></audio>
+      </div>
+    </div>
+    <div id="segmentsList"></div>
+  </section>
+</main>
+
+<script>
+let currentBookId = null;
+let pollTimer = null;
+
+document.querySelectorAll('nav button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
+    document.getElementById('tab-' + tab).classList.remove('hidden');
+    if (tab === 'voices' && currentBookId) loadCharacters();
+    if (tab === 'script' && currentBookId) loadScript();
+  };
+});
+
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+async function init() {
+  try {
+    const p = await api('/api/sync/ping');
+    document.getElementById('lanPill').textContent = `📱 安卓局域网同步地址：http://${p.lan_ip}:${p.port}`;
+  } catch (e) {}
+  await loadBooks();
+}
+
+async function loadBooks() {
+  const books = await api('/api/books');
+  const tbody = document.getElementById('booksBody');
+  tbody.innerHTML = '';
+  books.forEach(b => {
+    if (!currentBookId) currentBookId = b.book_id;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${b.title}</strong><div class="muted">${b.author || '未知作者'} · ${(b.total_words/10000).toFixed(1)}万字</div></td>
+      <td>${b.total_chapters}</td>
+      <td>${b.parsed_chapters || 0}</td>
+      <td>${b.voiced_chapters || 0}</td>
+      <td><button class="btn secondary" onclick="selectBook('${b.book_id}','${b.title}',${b.total_chapters})">选择</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+  const sel = books.find(x => x.book_id === currentBookId);
+  if (sel) selectBook(sel.book_id, sel.title, sel.total_chapters);
+}
+
+function selectBook(id, title, total) {
+  currentBookId = id;
+  document.getElementById('selectedBookInfo').textContent = `当前选中：《${title}》（ID: ${id}，共 ${total} 章）`;
+  pollLatestJob();
+}
+
+async function importByPath() {
+  const path = document.getElementById('importPath').value.trim();
+  if (!path) return alert('请输入文件路径');
+  const res = await api('/api/books/import-path', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({path})
+  });
+  currentBookId = res.book_id;
+  alert(`导入成功：《${res.title}》共 ${res.total_chapters} 章`);
+  await loadBooks();
+}
+
+async function importByUpload() {
+  const f = document.getElementById('importFile').files[0];
+  if (!f) return alert('请选择文件');
+  const fd = new FormData();
+  fd.append('file', f);
+  const res = await api('/api/books/import-upload', {method:'POST', body:fd});
+  currentBookId = res.book_id;
+  alert(`上传导入成功：《${res.title}》共 ${res.total_chapters} 章`);
+  await loadBooks();
+}
+
+async function startProduce(doParse, doVoices, doSynth) {
+  if (!currentBookId) return alert('请先选择书籍');
+  const s = parseInt(document.getElementById('startCh').value, 10);
+  const e = parseInt(document.getElementById('endCh').value, 10);
+  const force = document.getElementById('forceReparse').checked;
+  const res = await api(`/api/books/${currentBookId}/produce`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({start_chapter:s, end_chapter:e, do_parse:doParse, do_voices:doVoices, do_synth:doSynth, force_reparse:force})
+  });
+  pollJob(res.job_id);
+}
+
+async function pollLatestJob() {
+  const jobs = await api(`/api/jobs?book_id=${currentBookId}`);
+  if (jobs.length) renderJob(jobs[0]);
+}
+
+function pollJob(jobId) {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    const j = await api(`/api/jobs/${jobId}`);
+    renderJob(j);
+    if (j.status === 'done' || j.status === 'failed' || j.status === 'paused') {
+      clearInterval(pollTimer);
+      loadBooks();
+    }
+  }, 2000);
+}
+
+async function cancelActiveJob() {
+  try {
+    const res = await api('/api/jobs/cancel-active', {method: 'POST'});
+    document.getElementById('exportResult').textContent = res.message || '已发送暂停请求，正在安全释放显存…';
+    if (res.job_id) pollJob(res.job_id);
+  } catch (e) {
+    alert('暂停失败：' + e.message);
+  }
+}
+
+function renderJob(j) {
+  const st = document.getElementById('jobStatus');
+  st.textContent = `${j.status} (${Math.round((j.progress||0)*100)}%)`;
+  const cls = j.status === 'done' ? 'b-done' : j.status === 'failed' ? 'b-fail' : j.status === 'paused' ? 'b-pause' : 'b-run';
+  st.className = 'badge ' + cls;
+  const pre = document.getElementById('jobLog');
+  pre.textContent = j.log_text || j.message || '';
+  pre.scrollTop = pre.scrollHeight;
+}
+
+async function exportAbk(isFull) {
+  if (!currentBookId) return alert('请先选择书籍');
+  const payload = isFull
+    ? {include_text_only: true}
+    : {
+        start_chapter: parseInt(document.getElementById('startCh').value, 10),
+        end_chapter: parseInt(document.getElementById('endCh').value, 10),
+        include_text_only: false
+      };
+  const res = await api(`/api/books/${currentBookId}/export-abk`, {
+    method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)
+  });
+  document.getElementById('exportResult').innerHTML =
+    `✅ 已导出 <strong>${res.filename}</strong>（${res.size_mb} MB） · ` +
+    `<a style="color:#7bb0ff;" href="/api/exports/${encodeURIComponent(res.filename)}">下载书包</a>`;
+}
+
+let globalLib = [];
+
+async function loadVoiceLibrary() {
+  globalLib = await api('/api/voice-library');
+  const box = document.getElementById('libList');
+  if (!globalLib.length) { box.innerHTML = '<span class="muted">暂无全局音色，可在下方角色点“收藏”或直接上传真人干音。</span>'; return; }
+  box.innerHTML = globalLib.map(it => `
+    <div class="row" style="padding:6px 0; border-bottom:1px solid #2a3140; justify-content:space-between;">
+      <div><strong>${it.label}</strong> <span class="badge b-pending">${it.gender}</span> <span class="muted">${(it.voice_desc||'').slice(0,40)}</span></div>
+      <div class="row">
+        <audio controls src="/api/voice-library/${it.id}/audio?t=${Date.now()}"></audio>
+        <button class="btn secondary" onclick="deleteLibVoice('${it.id}')">删除</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function uploadToLibrary() {
+  const f = document.getElementById('libFile').files[0];
+  if (!f) return alert('请先选择 WAV/MP3/M4A 干音文件');
+  const fd = new FormData();
+  fd.append('file', f);
+  fd.append('label', document.getElementById('libLabel').value.trim() || f.name);
+  fd.append('gender', document.getElementById('libGender').value);
+  fd.append('voice_desc', document.getElementById('libDesc').value.trim());
+  await api('/api/voice-library/upload', {method:'POST', body:fd});
+  await loadVoiceLibrary();
+  if (currentBookId) await loadCharacters();
+}
+
+async function deleteLibVoice(vid) {
+  if (!confirm('确认删除该全局音色？')) return;
+  await api(`/api/voice-library/${vid}`, {method:'DELETE'});
+  await loadVoiceLibrary();
+}
+
+async function loadCharacters() {
+  if (!currentBookId) return;
+  await loadVoiceLibrary();
+  const chars = await api(`/api/books/${currentBookId}/characters`);
+  const tb = document.getElementById('charsBody');
+  tb.innerHTML = '';
+  const libOpts = globalLib.map(v => `<option value="${v.id}">${v.label} (${v.gender})</option>`).join('');
+  chars.forEach(c => {
+    const hasAudio = !!c.ref_audio_path;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${c.name}</strong></td>
+      <td class="muted">${c.gender}<br/>${(c.aliases||[]).join('、') || '-'}</td>
+      <td><textarea id="vd-${c.id}" rows="3" style="width:100%; min-width:250px;">${c.voice_desc||''}</textarea><div id="cands-${c.id}" style="margin-top:6px;"></div></td>
+      <td>${hasAudio ? `<audio controls src="/api/characters/${c.id}/audio?book_id=${currentBookId}&t=${Date.now()}"></audio>` : '<span class="muted">尚未生成</span>'}</td>
+      <td>
+        <div class="row" style="gap:6px;">
+          <button class="btn secondary" onclick="regenVoice(${c.id})">重捏</button>
+          <button class="btn secondary" onclick="genCandidates(${c.id})">3选1抽卡</button>
+          <label class="btn secondary" style="cursor:pointer;">上传干音<input type="file" accept=".wav,.mp3,.m4a,.flac" style="display:none;" onchange="uploadCharVoice(${c.id}, this.files[0])" /></label>
+          ${hasAudio ? `<button class="btn secondary" onclick="saveCharToLib(${c.id}, '${c.name}')">收藏</button>` : ''}
+        </div>
+        ${globalLib.length ? `<div class="row" style="margin-top:6px; gap:6px;"><select id="libSel-${c.id}" style="max-width:140px;">${libOpts}</select><button class="btn secondary" onclick="applyLibVoice(${c.id})">套用</button></div>` : ''}
+      </td>
+    `;
+    tb.appendChild(tr);
+  });
+}
+
+async function regenVoice(charId) {
+  const desc = document.getElementById('vd-' + charId).value;
+  await api(`/api/books/${currentBookId}/characters/${charId}/regen`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({voice_desc: desc})
+  });
+  await loadCharacters();
+}
+
+async function genCandidates(charId) {
+  const box = document.getElementById('cands-' + charId);
+  box.innerHTML = '<span class="muted">正在生成 3 条差异化候选（约 2 分钟）…</span>';
+  const desc = document.getElementById('vd-' + charId).value;
+  try {
+    const res = await api(`/api/books/${currentBookId}/characters/${charId}/candidates`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({voice_desc: desc, count: 3})
+    });
+    box.innerHTML = res.candidates.map(cd => `
+      <div class="row" style="margin-top:4px; gap:6px; background:#10141b; padding:4px 8px; border-radius:6px;">
+        <span class="badge b-pending">#${cd.index}</span>
+        <span class="muted">${cd.f0_med}Hz(±${cd.f0_std}) · 最高相似 ${cd.max_sim} (${cd.closest_name||'-'})</span>
+        <audio controls src="/api/books/${currentBookId}/characters/${charId}/candidate-audio/${encodeURIComponent(cd.filename)}?t=${Date.now()}"></audio>
+        <button class="btn ok" onclick="selectCandidate(${charId}, '${cd.filename}')">选用</button>
+      </div>
+    `).join('');
+  } catch (e) {
+    box.innerHTML = `<span style="color:#ff9494;">生成失败：${e.message}</span>`;
+  }
+}
+
+async function selectCandidate(charId, filename) {
+  await api(`/api/books/${currentBookId}/characters/${charId}/select-candidate`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({filename})
+  });
+  await loadCharacters();
+}
+
+async function uploadCharVoice(charId, file) {
+  if (!file) return;
+  const fd = new FormData();
+  fd.append('file', file);
+  await api(`/api/books/${currentBookId}/characters/${charId}/upload-voice`, {method:'POST', body:fd});
+  await loadCharacters();
+}
+
+async function saveCharToLib(charId, name) {
+  await api('/api/voice-library/save-from-char', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({book_id: currentBookId, char_id: charId, label: name})
+  });
+  await loadVoiceLibrary();
+  alert(`已将「${name}」收藏到全局音色库！`);
+}
+
+async function applyLibVoice(charId) {
+  const vid = document.getElementById('libSel-' + charId).value;
+  if (!vid) return;
+  await api(`/api/books/${currentBookId}/characters/${charId}/apply-library/${vid}`, {method:'POST'});
+  await loadCharacters();
+}
+
+async function loadScript() {
+  if (!currentBookId) return;
+  const ch = parseInt(document.getElementById('scriptCh').value, 10);
+  document.getElementById('chapterAudio').src = `/api/books/${currentBookId}/chapters/${ch}/audio?t=${Date.now()}`;
+  const segs = await api(`/api/books/${currentBookId}/chapters/${ch}/segments`);
+  const box = document.getElementById('segmentsList');
+  box.innerHTML = '';
+  if (!segs.length) { box.innerHTML = '<div class="card muted">该章节尚未解析</div>'; return; }
+  let lastSceneId = 0;
+  segs.forEach(s => {
+    const sid = s.scene_id || 0;
+    if (sid > 0 && sid !== lastSceneId) {
+      lastSceneId = sid;
+      const sc = document.createElement('div');
+      sc.className = 'card';
+      sc.style.cssText = 'padding:8px 14px; margin:14px 0 8px; background:#151f2e; border-left:4px solid #f5a623;';
+      sc.innerHTML = `<span class="badge b-pause">场景 ${sid}</span> <strong style="margin-left:6px; font-size:13px;">${s.scene_desc || '新场景'}</strong>`;
+      box.appendChild(sc);
+    }
+    const div = document.createElement('div');
+    div.className = `seg-card ${s.seg_type}`;
+    const cueHtml = s.scene_cue ? ` <span class="muted" style="font-size:12px;">(${s.scene_cue})</span>` : '';
+    div.innerHTML = `
+      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+        <div><strong>#${s.seg_order} [${s.speaker}]</strong> <span class="badge b-pending">${s.seg_type}</span> <span class="badge b-run">${s.emotion}</span>${cueHtml} <span class="muted">${s.start_ms>=0 ? (s.start_ms/1000).toFixed(2)+'s–'+(s.end_ms/1000).toFixed(2)+'s' : '未合成'}</span></div>
+        <div class="row">
+          <button class="btn secondary" onclick="saveSeg(${s.id})">保存</button>
+          <button class="btn secondary" onclick="resynthSeg(${ch},${s.id})">重录该句</button>
+        </div>
+      </div>
+      <textarea id="st-${s.id}" rows="2" style="width:100%;">${s.text}</textarea>
+      ${s.wav_path ? `<audio style="margin-top:6px;" controls src="/api/segments/${s.id}/audio?book_id=${currentBookId}&chapter_id=${ch}&t=${Date.now()}"></audio>` : ''}
+    `;
+    box.appendChild(div);
+  });
+}
+
+async function saveSeg(segId) {
+  const text = document.getElementById('st-' + segId).value;
+  await api(`/api/segments/${segId}`, {
+    method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text})
+  });
+}
+
+async function resynthSeg(ch, segId) {
+  await saveSeg(segId);
+  await api(`/api/books/${currentBookId}/chapters/${ch}/segments/${segId}/resynth`, {method:'POST'});
+  await loadScript();
+}
+
+init();
+</script>
+</body>
+</html>

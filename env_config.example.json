@@ -1,0 +1,50 @@
+{
+  "root_dir": "C:\\NovelVoice-Studio",
+  "env_vars": {
+    "UV_CACHE_DIR": "C:\\NovelVoice-Studio\\.cache\\uv",
+    "UV_PYTHON_INSTALL_DIR": "C:\\NovelVoice-Studio\\.cache\\uv-python",
+    "HF_HOME": "C:\\NovelVoice-Studio\\.cache\\hf",
+    "TORCHINDUCTOR_CACHE_DIR": "C:\\NovelVoice-Studio\\.cache\\torch_inductor"
+  },
+  "tools": {
+    "uv": "uv",
+    "strata": "strata",
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe"
+  },
+  "python_envs": {
+    "app_venv": "C:\\NovelVoice-Studio\\envs\\app-venv\\Scripts\\python.exe",
+    "qwentts_venv": "C:\\NovelVoice-Studio\\envs\\qwentts-venv\\Scripts\\python.exe",
+    "indextts_venv": "C:\\NovelVoice-Studio\\repos\\index-tts\\.venv\\Scripts\\python.exe"
+  },
+  "repos": {
+    "index_tts": "C:\\NovelVoice-Studio\\repos\\index-tts"
+  },
+  "models": {
+    "llm_strata_dir": "C:\\NovelVoice-Studio\\models\\llm\\qwen4-unbound-strata",
+    "llm_repo": "nokeepai/Qwen4-35B-A3B-Unbound-Strata",
+    "qwen3_tts_voicedesign_dir": "C:\\NovelVoice-Studio\\models\\qwen3-tts-vd",
+    "qwen3_tts_voicedesign_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+    "indextts2_dir": "C:\\NovelVoice-Studio\\models\\indextts2",
+    "indextts25_dir": "C:\\NovelVoice-Studio\\models\\indextts25",
+    "indextts25_repo": "IndexTeam/IndexTTS-2.5"
+  },
+  "indextts_runtime": {
+    "version": "2.5",
+    "use_accel": false,
+    "use_torch_compile": true,
+    "use_emo_bank": false,
+    "use_qwen_emo": false,
+    "torch_compile_min_segments": 80,
+    "temperature": 0.55,
+    "top_p": 0.70,
+    "top_k": 20,
+    "repetition_penalty": 8.0,
+    "num_beams": 3
+  },
+  "strata_server": {
+    "preset_name": "qwen4-unbound-16k",
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model_id": "qwen4-35b-a3b-custom-qwen4-35b-a3b-unbound-compact"
+  }
+}

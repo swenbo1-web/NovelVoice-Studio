@@ -1,0 +1,72 @@
+# ============================================================
+# NovelVoice Studio - Strict Open-Source .gitignore
+# Never commit local configs, models, venvs, novels, audio, or signing keys.
+# ============================================================
+
+# Local machine configuration & personal notes
+/env_config.json
+/离线听书音频生成提速方案.md
+
+# Local data, books, audio outputs, voice library & benchmarks
+/projects/
+/voice_library/
+/exports/
+/tests/
+studio/studio.db
+studio/studio.db-wal
+studio/studio.db-shm
+studio/metrics/
+studio/emo_bank/*.wav
+studio/emo_bank/*.mp3
+studio/emo_bank/*.m4a
+
+# Local runtimes, caches, third-party repos, tools & model weights
+/.cache/
+/envs/
+/models/
+/repos/
+/tools/
+/app/
+
+# Android local SDK, signing secrets & build outputs
+android/keystore.jks
+android/keystore.properties
+android/local.properties
+android/.gradle/
+android/.kotlin/
+android/app/build/
+android/build/
+*.apk
+*.aab
+*.abk
+*.jks
+*.keystore
+
+# Large media & weight extensions (safety net)
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.pth
+*.pt
+*.bin
+*.safetensors
+*.gguf
+*.strata
+*.onnx
+
+# Python / IDE / OS noise
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

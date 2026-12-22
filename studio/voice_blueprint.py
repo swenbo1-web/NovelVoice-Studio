@@ -1,0 +1,160 @@
+"""6-Dimension Acoustic Blueprint for Qwen3-TTS-1.7B-VoiceDesign.
+
+Tuned for Modern Urban TV-Drama / Natural Conversational Realism:
+- ZERO announcer/radio-drama/stage triggers ("播音腔", "电台", "广播剧", "朗诵", "夸张").
+- Expands concise character descriptions into structured 55-85 Chinese-char
+  natural acoustic prompts (Identity/Age, Pitch Register, Vocal Texture,
+  Pace/Rhythm, Conversational Baseline, Everyday Scene).
+"""
+from __future__ import annotations
+
+import re
+
+FEMALE_HINTS = ("女", "姐", "妹", "姨", "妈", "母", "娘", "姑", "婆", "千金", "御姐", "少女", "萝莉")
+ELDER_HINTS = ("老年", "老人", "奶奶", "爷爷", "外婆", "外公", "老太太", "老头", "六十", "七十", "55", "60", "65")
+MIDDLE_HINTS = ("中年", "父", "母", "妈", "爸", "姨", "大姐", "叔", "伯", "四十", "五十", "40", "45", "50", "38", "36")
+YOUNG_HINTS = ("少年", "少女", "萝莉", "学生", "小伙", "二十", "廿", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28")
+REGISTER_HINTS = ("音区", "高音", "中高音", "中低音", "低音区", "低沉", "清亮", "清脆", "脆甜", "沙哑", "烟嗓", "洪亮")
+PACE_HINTS = ("语速", "节奏", "利落", "轻快", "缓慢", "舒缓", "从容", "急促", "沉稳")
+
+
+def is_female_voice(name: str, gender: str = "", raw_desc: str = "") -> bool:
+    g = (gender or "").strip().lower()
+    if g in ("female", "f", "女"):
+        return True
+    if g in ("male", "m", "男"):
+        return False
+    combo = f"{name} {raw_desc}"
+    return any(k in combo for k in FEMALE_HINTS)
+
+
+def _infer_age_phrase(age_group: str, raw_desc: str, female: bool) -> str:
+    m = re.search(
+        r"(\d{2}\s*岁|二十[出几一二三四五六七八九]?岁|三十[出几一二三四五六七八九]?岁|四十[出几一二三四五六七八九]?岁|五十[出几一二三四五六七八九]?岁)",
+        raw_desc,
+    )
+    if m:
+        return m.group(1)
+    ag = (age_group or "").strip().lower()
+    if ag == "elder" or any(k in raw_desc for k in ELDER_HINTS):
+        return "60岁左右"
+    if ag == "middle" or any(k in raw_desc for k in MIDDLE_HINTS):
+        return "45岁左右"
+    if ag == "young" or any(k in raw_desc for k in YOUNG_HINTS):
+        return "24岁左右" if female else "25岁左右"
+    return "29岁左右" if female else "32岁左右"
+
+
+def _strip_broadcast_words(text: str) -> str:
+    t = text or ""
+    for w in ("播音员", "播音腔", "播音", "广播剧", "电台主持", "电台", "朗诵腔", "朗诵", "舞台剧", "夸张"):
+        t = t.replace(w, "")
+    return re.sub(r"\s+", " ", t).strip("，。；、 ")
+
+
+def build_voicedesign_prompt(name: str, gender: str, age_group: str, raw_desc: str) -> str:
+    """Build a natural, zero-announcer 55-85 char 6-dimension VoiceDesign prompt."""
+    desc = _strip_broadcast_words(raw_desc)
+    female = is_female_voice(name, gender, desc)
+    has_reg = any(k in desc for k in REGISTER_HINTS)
+    has_pace = any(k in desc for k in PACE_HINTS)
+
+    if name == "旁白":
+        if len(desc) >= 48 and has_reg and has_pace and ("平淡" in desc or "平直" in desc or "日常故事" in desc):
+            return desc
+        return (
+            "一位34岁左右沉静平淡的现代都市男性，中低音区干净稳重、语调平直克制、情绪起伏很少，"
+            "语速平稳均匀、气息平顺，像安静客观地讲一段日常故事，不拿腔不刻意加重音，彻底拒绝播音腔、电台主持感和朗诵腔。"
+        )
+
+    if len(desc) >= 48 and has_reg and has_pace:
+        if "电视剧" not in desc and "自然松弛" not in desc:
+            return f"{desc}。像现代都市电视剧同期生活原声对白一样自然松弛，口语化真实克制，不端腔不朗诵。"
+        return desc
+
+    age_str = _infer_age_phrase(age_group, desc, female)
+    role_word = "女性" if female else "男性"
+
+    if female:
+        if any(k in desc for k in ("御姐", "强势", "泼辣", "高傲", "霸气", "女强", "总裁")):
+            reg, tex, pace, vibe = "中音区", "清晰干净有质感", "语速中偏快、说话利落干脆", "自信飒爽但不歇斯底里，像真人职场对话"
+        elif any(k in desc for k in ("娇", "甜", "千金", "萝莉", "少女", "活泼", "俏皮", "元气")):
+            reg, tex, pace, vibe = "中高音区", "清甜明亮、自然圆润", "语速轻快口语化、尾音自然微扬", "鲜活灵动带一点小任性和笑意"
+        elif any(k in desc for k in ("温柔", "柔和", "治愈", "软糯", "文静", "害羞", "柔弱")):
+            reg, tex, pace, vibe = "中音区", "细腻柔润、带自然轻气声", "语速舒缓随和、停顿自然", "温和真诚像私下轻声聊天"
+        elif any(k in desc for k in ("知性", "优雅", "干练", "面试官", "经理", "成熟", "冷")):
+            reg, tex, pace, vibe = "中低音区", "干净醇顺、生活化大方", "语速平稳利落、口吻克制", "冷静自然有气质、不拿腔拿调"
+        elif any(k in desc for k in ("中年", "母", "妈", "姨", "大姐", "慈祥", "虚弱")):
+            reg, tex, pace, vibe = "中音区", "带真实生活质感", "语速自然舒展、很接地气", "像家里长辈日常说话一样真挚自然"
+        else:
+            reg, tex, pace, vibe = "中高音区", "明亮干净、自然耐听", "语速轻快口语化", "松弛自然、有生活气息"
+    else:
+        if any(k in desc for k in ("胖", "粗", "豪爽", "大哥", "混混", "老大", "威慑", "匪")):
+            reg, tex, pace, vibe = "中低音区", "带一点真实烟嗓沙哑质感", "语速爽利干脆", "说话直来直去、有生活江湖气"
+        elif any(k in desc for k in ("少年", "阳光", "小伙", "清朗", "年轻", "俊朗", "痞", "浪")):
+            reg, tex, pace, vibe = "中偏高音区", "清朗干净、自然松弛", "语速轻快随性、带口语弹性", "像年轻朋友平时聊天一样轻松鲜活"
+        elif any(k in desc for k in ("儒雅", "书卷", "温和", "父亲", "医生", "学者", "优雅")):
+            reg, tex, pace, vibe = "中音区", "温润随和、带一点生活暖意", "语速适中舒缓", "内敛真诚、说话不紧不慢"
+        elif any(k in desc for k in ("冷冽", "阴沉", "高管", "老板", "经理", "算计", "精英")):
+            reg, tex, pace, vibe = "中低音区", "干净偏冷静、不刻意压嗓", "语速偏快利落、停顿自然", "冷静克制但真实接地气"
+        elif any(k in desc for k in ("老", "中年", "叔", "老爷", "沧桑", "烟嗓", "沙哑")):
+            reg, tex, pace, vibe = "中低音区", "微带烟嗓和生活阅历感", "语速稳健随意", "随性实在、毫无端腔"
+        else:
+            reg, tex, pace, vibe = "中音区", "干净自然、辨识度高", "语速适中口语化", "真实松弛、像日常对话"
+
+    core_trait = f"角色特点：{desc}。" if desc else ""
+    return (
+        f"一位{age_str}的中文{role_word}声音，{reg}，音质{tex}。"
+        f"{pace}，情绪基线{vibe}。{core_trait}"
+        f"像现代都市电视剧同期生活原声对白一样自然松弛，口语化真实克制，不端腔不朗诵。"
+    )
+
+
+def pick_audition_text(name: str, gender: str = "", voice_desc: str = "") -> str:
+    """Pick a relaxed, everyday conversational audition line (zero stagey drama)."""
+    if name == "旁白":
+        return "雨下得不算大，韩谦坐在路边啃完半个面包，顺手点开手机看了眼时间，心里其实早就有打算了。"
+    desc = voice_desc or ""
+    combo = f"{name} {desc}"
+    if is_female_voice(name, gender, desc):
+        if any(k in combo for k in ("病", "虚弱")):
+            return "谦啊，你在外头好好照顾自己，别老省着吃，妈这边真的没事，听见没有？"
+        if any(k in combo for k in ("大姐", "泼辣", "高亢", "雷厉", "嗓门")):
+            return "哎呀你这孩子怎么这么倔呢，有事直接跟姐说就行，别一个人闷着呀。"
+        if any(k in combo for k in ("中年", "母", "妈", "姨", "慈祥", "温和")):
+            return "哎呀，这事儿可不能马虎，你出门在外多加小心，有什么难处千万别硬扛着。"
+        if any(k in combo for k in ("御姐", "强势", "霸气", "冷艳", "高管", "主管", "老板")):
+            return "行了，别绕弯子了。方案放这儿就行，能办就赶紧推进，办不了咱们再商量。"
+        if any(k in combo for k in ("娇", "千金", "傲娇", "脆", "明艳")):
+            return "哟，这才几天没见，还学会嘴硬了？行吧，待会儿可别反过来找我帮忙啊。"
+        if any(k in combo for k in ("软糯", "萝莉", "三无", "少女", "甜")):
+            return "哎，你怎么才来呀，我都等好一会儿了，再晚点好吃的都要没啦。"
+        return "你确定要这么做吗？话我先说在前头，回头真弄麻烦了别怪我没提醒你。"
+
+    if any(k in combo for k in ("混混", "豪爽", "粗犷", "胖", "大哥", "威慑", "匪")):
+        return "行啊，小子胆子倒不小。那今天这事儿咱们就当面聊清楚，别绕圈子了。"
+    if any(k in combo for k in ("老", "沙哑", "烟嗓", "老爷", "沧桑")):
+        return "年轻时候我也一样急脾气，可这事急不来的，沉住气慢慢来就行。"
+    if any(k in combo for k in ("中年", "父亲", "爸爸", "温润", "经理", "领导", "衙门")):
+        return "这事儿牵扯不小，大家先别急着下结论，把实际情况捋清楚再定吧。"
+    if any(k in combo for k in ("痞", "浪", "阳光", "少年", "小伙", "清朗", "俊朗")):
+        return "哟，这事儿还有点意思。行吧，既然都这么说了，那咱们就按规矩来呗。"
+    return "别慌，先把情况慢慢说清楚，总能找到合适的办法解决的。"
+
+
+def mutate_prompt_for_separation(base_prompt: str, gender: str, attempt_idx: int) -> str:
+    """Shift acoustic register/texture naturally when CAMPPlus flags a voiceprint collision."""
+    if attempt_idx <= 0:
+        return base_prompt
+    female = (gender or "").lower() in ("female", "f", "女")
+    if female:
+        shifts = [
+            " 【音色区分强化】：请换一个更轻盈自然的日常说话音高与口吻，语速稍微加快，像现实里另一个年轻女生在聊天。",
+            " 【音色区分强化】：请略微调整音区高低与咬字松弛度，带一点独特的轻沙或清亮质感，保持生活化真实对白。",
+        ]
+    else:
+        shifts = [
+            " 【音色区分强化】：请换成更年轻清亮一点的日常中音区，减少刻意低沉共鸣，语速轻快自然，像普通朋友聊天。",
+            " 【音色区分强化】：请换一种有辨识度的真实嗓音质感（略带烟嗓或清瘦干练中音），语调自然随性，不要端着说话。",
+        ]
+    return base_prompt + shifts[min(attempt_idx - 1, len(shifts) - 1)]

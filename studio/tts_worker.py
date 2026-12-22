@@ -858,6 +858,7 @@ def main():
                 err = str(e)
                 print(f"[TTSWorker] ch={ch_id} seg={seg_id} error try {attempt+1}/3: {err}", flush=True)
                 if torch.cuda.is_available():
+                    torch.cuda.synchronize()
                     torch.cuda.empty_cache()
 
         _record_result(
@@ -973,9 +974,6 @@ def main():
                 _drain_io_and_retries(run_retries=True)
             last_win_id = cur_win
 
-            if torch.cuda.is_available() and b_idx % 20 == 0:
-                torch.cuda.empty_cache()
-
             can_fast_batch = (
                 accel_engine is not None
                 and all(it["emo_wav"] is None and it["tokens"] is not None for it in bucket)
@@ -1058,6 +1056,7 @@ def main():
                     flush=True,
                 )
                 if torch.cuda.is_available():
+                    torch.cuda.synchronize()
                     torch.cuda.empty_cache()
                 _drain_io_and_retries(run_retries=False)
                 for item in bucket:

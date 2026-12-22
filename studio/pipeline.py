@@ -235,6 +235,7 @@ def _run_worker(
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -508,6 +509,7 @@ def _synth_segments_streaming(
 
     total_tasks = len(tasks)
     done_counter = {"n": 0, "failed": 0}
+    completed_seg_ids: set[int] = set()
     recent_gen: deque[float] = deque(maxlen=15)
     recent_rtf: deque[float] = deque(maxlen=15)
 
@@ -536,6 +538,7 @@ def _synth_segments_streaming(
             first_seg_sec = round(time.perf_counter() - t_stage3, 2)
         sid = int(r["seg_id"])
         cid = int(r.get("chapter_id", 0))
+        completed_seg_ids.add(sid)
         done_counter["n"] += 1
         gen_s = float(r.get("gen_s", 0.0) or 0.0)
         rtf_v = float(r.get("rtf", 0.0) or 0.0)
@@ -663,18 +666,48 @@ def _synth_segments_streaming(
                 in_json = Path(td) / "tts_tasks.json"
                 out_json = Path(td) / "tts_results.json"
                 met_json = Path(td) / "tts_metrics.json"
-                in_json.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
                 cmd[cmd.index("--tasks-json") + 1] = str(in_json)
                 cmd[cmd.index("--out-json") + 1] = str(out_json)
                 cmd.extend(["--metrics-json", str(met_json)])
-                _run_worker(
-                    cmd,
-                    log_fn,
-                    job_id=job_id,
-                    on_seg_result=on_seg_result,
-                )
-                if met_json.is_file():
-                    worker_metrics = json.loads(met_json.read_text(encoding="utf-8"))
+
+                remaining_tasks = list(tasks)
+                max_restarts = 4
+                restarts = 0
+                while True:
+                    before_done = len(completed_seg_ids)
+                    in_json.write_text(json.dumps(remaining_tasks, ensure_ascii=False, indent=2), encoding="utf-8")
+                    try:
+                        _run_worker(
+                            cmd,
+                            log_fn,
+                            job_id=job_id,
+                            on_seg_result=on_seg_result,
+                        )
+                        if met_json.is_file():
+                            worker_metrics = json.loads(met_json.read_text(encoding="utf-8"))
+                        break
+                    except JobCancelledError:
+                        raise
+                    except RuntimeError as we:
+                        made_progress = len(completed_seg_ids) > before_done
+                        remaining_tasks = [t for t in tasks if int(t["seg_id"]) not in completed_seg_ids]
+                        if (
+                            not remaining_tasks
+                            or restarts >= max_restarts
+                            or (restarts > 0 and not made_progress)
+                        ):
+                            raise
+                        restarts += 1
+                        short_err = str(we).splitlines()[0][:140]
+                        log_fn(
+                            f"⚠️ 合成子进程异常退出（{short_err}），已保存全部进度，"
+                            f"3 秒后自动重启续跑剩余 {len(remaining_tasks)} 句（第 {restarts}/{max_restarts} 次恢复）…"
+                        )
+                        if job_id:
+                            update_job(job_id, message=f"子进程异常退出，自动恢复中 ({restarts}/{max_restarts})…")
+                        time.sleep(3.0)
+                        if _is_cancelled(job_id):
+                            raise JobCancelledError("Job paused by user.")
         else:
             log_fn(f"Stage 3: All {skipped_by_hash} segment WAV(s) matched input_hash cache.")
     finally:

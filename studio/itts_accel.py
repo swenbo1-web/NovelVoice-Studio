@@ -364,6 +364,7 @@ class CUDAGraphGPT2Runner:
         self.attn_mask: Optional[torch.Tensor] = None
         self.pos_table: Optional[torch.Tensor] = None
         self._reorder_flat: Optional[torch.Tensor] = None
+        self._capture_stream: Optional[torch.cuda.Stream] = None
         self._graph_pool = None
         self._graphs: dict[tuple[int, int], dict[str, Any]] = {}
         self._tier_short_cap: int = 256 if self.kv_cap > 256 else self.kv_cap
@@ -392,6 +393,7 @@ class CUDAGraphGPT2Runner:
         )
         max_pos = max(self.kv_cap + 256, int(getattr(self.inf_model.config, "n_positions", 2500)) + 256)
         self.pos_table = torch.arange(max_pos, dtype=torch.long, device=self.device)
+        self._capture_stream = torch.cuda.Stream(device=self.device)
         self._graph_pool = torch.cuda.graph_pool_handle()
 
     def release(self) -> None:
@@ -400,6 +402,7 @@ class CUDAGraphGPT2Runner:
         self._reorder_flat = None
         self.attn_mask = None
         self.pos_table = None
+        self._capture_stream = None
         self._graph_pool = None
 
     def _run_24_layers_graphable(
@@ -456,12 +459,15 @@ class CUDAGraphGPT2Runner:
         mask_slice.fill_(float("-inf"))
         mask_slice[:, :, :, 0] = 0.0
 
-        s = torch.cuda.Stream(device=self.device)
+        torch.cuda.synchronize(self.device)
+        s = self._capture_stream
+        assert s is not None
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s), torch.no_grad(), torch.amp.autocast("cuda", dtype=self.dtype):
             for _ in range(3):
                 _ = self._run_24_layers_graphable(b_beams, step_cap, tok_id, mel_pos, kv_pos, mask_slice)
         torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self._graph_pool), torch.no_grad(), torch.amp.autocast("cuda", dtype=self.dtype):
@@ -470,6 +476,7 @@ class CUDAGraphGPT2Runner:
         # Restore caller's prefill state untouched!
         mask_slice.copy_(saved_mask)
         self.kv_stack[:, :, :b_beams, :, 0:1, :].copy_(saved_kv0)
+        torch.cuda.synchronize(self.device)
 
         entry = {
             "graph": graph,

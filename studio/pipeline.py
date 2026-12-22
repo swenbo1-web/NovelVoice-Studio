@@ -30,6 +30,7 @@ from .config import (
     INDEXTTS25_MODEL_DIR,
     INDEXTTS2_MODEL_DIR,
     INDEXTTS_BATCH_SIZE,
+    INDEXTTS_BIGVGAN_COMPILE,
     INDEXTTS_CFM_CHUNK_SIZE,
     INDEXTTS_CHAPTER_WINDOW,
     INDEXTTS_CHUNK_FLATTENING,
@@ -46,6 +47,7 @@ from .config import (
     INDEXTTS_QWEN_EMO_NARRATOR_SCALE,
     INDEXTTS_REPETITION_PENALTY,
     INDEXTTS_S2MEL_BF16,
+    INDEXTTS_S2MEL_MAX_REF_SEC,
     INDEXTTS_TEMPERATURE,
     INDEXTTS_TF32,
     INDEXTTS_TOP_K,
@@ -572,6 +574,8 @@ def _synth_segments_streaming(
                 str(INDEXTTS_CHAPTER_WINDOW),
                 "--kv-graph-cap",
                 str(INDEXTTS_KV_GRAPH_CAP),
+                "--s2mel-max-ref-sec",
+                str(INDEXTTS_S2MEL_MAX_REF_SEC),
                 "--max-batch-chars",
                 str(INDEXTTS_MAX_BATCH_CHARS),
                 "--max-len-ratio",
@@ -593,6 +597,8 @@ def _synth_segments_streaming(
                 cmd.append("--no-s2mel-bf16")
             if not INDEXTTS_TF32:
                 cmd.append("--no-tf32")
+            if not INDEXTTS_BIGVGAN_COMPILE:
+                cmd.append("--no-bigvgan-compile")
             if pron_json.is_file():
                 cmd.extend(["--book-pron-json", str(pron_json)])
             if INDEXTTS_VERSION == "2.5" and INDEXTTS_USE_ACCEL:

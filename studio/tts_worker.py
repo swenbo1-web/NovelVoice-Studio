@@ -252,7 +252,7 @@ def main():
     parser.add_argument("--use-qwen-emo", action="store_true")
     parser.add_argument("--qwen-emo-dialogue-scale", type=float, default=0.58)
     parser.add_argument("--qwen-emo-narrator-scale", type=float, default=0.32)
-    parser.add_argument("--compile-min-segments", type=int, default=80)
+    parser.add_argument("--compile-min-segments", type=int, default=40)
     parser.add_argument("--book-pron-json", default="")
     parser.add_argument("--temperature", type=float, default=0.66)
     parser.add_argument("--top-p", type=float, default=0.76)
@@ -260,10 +260,12 @@ def main():
     parser.add_argument("--repetition-penalty", type=float, default=8.0)
     parser.add_argument("--num-beams", type=int, default=3)
     parser.add_argument("--emo-gain", type=float, default=1.0)
-    parser.add_argument("--batch-size", type=int, default=6)
+    parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--cfm-chunk-size", type=int, default=4)
-    parser.add_argument("--chapter-window", type=int, default=5)
-    parser.add_argument("--kv-graph-cap", type=int, default=640)
+    parser.add_argument("--chapter-window", type=int, default=12)
+    parser.add_argument("--kv-graph-cap", type=int, default=512)
+    parser.add_argument("--s2mel-max-ref-sec", type=float, default=7.5)
+    parser.add_argument("--no-bigvgan-compile", action="store_true")
     parser.add_argument("--max-batch-chars", type=int, default=95)
     parser.add_argument("--max-len-ratio", type=float, default=1.35)
     parser.add_argument("--no-kv-cache-opt", action="store_true")
@@ -394,7 +396,11 @@ def main():
     effective_compile = False
     if args.version == "2.5":
         os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(_BASE_DIR / ".cache" / "torch_inductor"))
+        os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
         effective_compile = bool(args.use_torch_compile and len(todo_tasks) >= args.compile_min_segments)
+        # When our Tier 1-3 accel engine is active, it folds weight_norm + installs _FastDiTStep FIRST
+        # and then compiles both _FastDiTStep and pure-FP32 BigVGAN (avoiding upstream double compile!).
+        upstream_compile = bool(effective_compile and args.use_accel)
         from indextts.infer_v2_5 import IndexTTS2
 
         print(
@@ -411,7 +417,7 @@ def main():
             use_cuda_kernel=False,
             use_deepspeed=False,
             use_accel=args.use_accel,
-            use_torch_compile=effective_compile,
+            use_torch_compile=upstream_compile,
             use_qwen_emo=bool(args.use_qwen_emo),
         )
     else:
@@ -448,15 +454,19 @@ def main():
         max_batch_chars=max(20, int(args.max_batch_chars)),
         max_len_ratio=max(1.0, float(args.max_len_ratio)),
         max_text_tokens_per_segment=100,
+        s2mel_max_ref_sec=max(0.0, float(args.s2mel_max_ref_sec)),
+        enable_s2mel_compile=effective_compile,
+        enable_bigvgan_compile=bool(effective_compile and not args.no_bigvgan_compile),
     )
     if args.version == "2.5" and not args.use_accel:
         accel_engine = LosslessIndexTTS25Engine(tts, accel_cfg)
         accel_engine.install()
         print(
             f"[TTSWorker] Lossless accel active: batch={accel_cfg.batch_size}, cfm_chunk={accel_cfg.cfm_chunk_size}, "
-            f"win={accel_cfg.chapter_window}, cuda_graph={accel_engine._graph_runner is not None}, "
-            f"flat={accel_cfg.enable_chunk_flattening}, xspk={accel_cfg.enable_cross_speaker_gpt}, "
-            f"s2mel_bf16={accel_cfg.enable_s2mel_bf16}, tf32={accel_cfg.enable_tf32}",
+            f"win={accel_cfg.chapter_window}, kv_cap={accel_cfg.kv_graph_cap}, cuda_graph={accel_engine._graph_runner is not None}, "
+            f"s2mel_ref={accel_cfg.s2mel_max_ref_sec}s, wn_folded={accel_engine._s2mel_wn_removed}, "
+            f"s2mel_compile={accel_engine._s2mel_compiled}, bv_compile={accel_engine._bigvgan_compiled}, "
+            f"flat={accel_cfg.enable_chunk_flattening}, xspk={accel_cfg.enable_cross_speaker_gpt}",
             flush=True,
         )
 

@@ -109,7 +109,8 @@ def main() -> int:
             f"temp={config.INDEXTTS_TEMPERATURE}, top_p={config.INDEXTTS_TOP_P}, "
             f"top_k={config.INDEXTTS_TOP_K}, rep={config.INDEXTTS_REPETITION_PENALTY}, "
             f"beams={config.INDEXTTS_NUM_BEAMS}, emo_gain={config.INDEXTTS_EMO_GAIN}, "
-            f"rules={len(pronunciation.BUILTIN_POLYPHONE_RULES)}"
+            f"batch={config.INDEXTTS_BATCH_SIZE}/win={config.INDEXTTS_CHAPTER_WINDOW}/ref={config.INDEXTTS_S2MEL_MAX_REF_SEC}s, "
+            f"compile={config.INDEXTTS_USE_TORCH_COMPILE}, rules={len(pronunciation.BUILTIN_POLYPHONE_RULES)}"
         )
     except Exception as e:
         print(f"[FAIL] Studio import/DB error: {e}")

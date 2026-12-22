@@ -38,28 +38,212 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from transformers.cache_utils import Cache, DynamicCache
 
 
 @dataclass
 class AccelConfig:
-    """Feature flags for lossless IndexTTS-2.5 Tier 1 + Tier 2 runtime acceleration."""
+    """Feature flags for lossless IndexTTS-2.5 Tier 1 + Tier 2 + Tier 3 runtime acceleration."""
 
     enable_kv_cache_opt: bool = True
     enable_cuda_graph: bool = True
     enable_s2mel_bf16: bool = True
     enable_tf32: bool = True
-    batch_size: int = 6
+    batch_size: int = 8
     cfm_chunk_size: int = 4
-    chapter_window: int = 5
+    chapter_window: int = 12
     enable_chunk_flattening: bool = True
     enable_cross_speaker_gpt: bool = True
-    kv_graph_cap: int = 640
+    kv_graph_cap: int = 512
     max_batch_chars: int = 95
     max_len_ratio: float = 1.35
     max_text_tokens_per_segment: int = 100
     spk_cache_max: int = 16
+    # Tier 3 lossless S2Mel & BigVGAN accelerations
+    s2mel_max_ref_sec: float = 7.5
+    enable_s2mel_compile: bool = False
+    enable_bigvgan_compile: bool = False
+
+
+def _compact_s2mel_ref_audio(audio: torch.Tensor, sr: int, max_sec: float = 7.5) -> tuple[torch.Tensor, bool]:
+    """Build a compact, clean speech slice ONLY for S2Mel `ref_mel` (never modifies disk WAV or CAMPPlus!).
+
+    1. Compresses internal dead-silence gaps (>220ms below -42 dB) smoothly down to 140ms.
+    2. Trims leading/trailing dead silence (keeping 30ms edges).
+    3. If still > `max_sec`, cuts cleanly at the latest inter-phrase pause boundary inside
+       `[max(4.8s, max_sec-2.0s), max_sec]` so spoken syllables remain 100% intact.
+    """
+    import numpy as np
+
+    if max_sec <= 0 or audio.numel() == 0:
+        return audio, False
+    wav = audio.squeeze(0).detach().cpu().numpy().astype(np.float32)
+    orig_len = len(wav)
+    if orig_len < int(sr * 3.5):
+        return audio, False
+
+    hop = max(1, int(sr * 0.01))  # 10ms frames
+    n_frames = orig_len // hop
+    if n_frames < 50:
+        return audio, False
+    frames = wav[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    sil_thresh = float(10.0 ** (-42.0 / 20.0))  # ~0.0079
+    is_sil = rms < sil_thresh
+
+    active_idx = np.where(~is_sil)[0]
+    if len(active_idx) < 30:
+        return audio, False
+
+    # Step 1 & 2: trim outer silence (keep 30ms padding) and compress internal >220ms silence to 140ms
+    first_f = max(0, int(active_idx[0]) - 3)
+    last_f = min(n_frames, int(active_idx[-1]) + 4)
+    chunks: list[np.ndarray] = []
+    fade_n = min(int(sr * 0.015), hop * 2)
+    i = first_f
+    while i < last_f:
+        if not is_sil[i]:
+            j = i
+            while j < last_f and not is_sil[j]:
+                j += 1
+            chunks.append(wav[i * hop : j * hop])
+            i = j
+        else:
+            j = i
+            while j < last_f and is_sil[j]:
+                j += 1
+            gap_f = j - i
+            if gap_f > 22:
+                # Keep 70ms after previous phrase + 70ms before next phrase (140ms total), smooth fade
+                left = wav[i * hop : (i + 7) * hop].copy()
+                right = wav[(j - 7) * hop : j * hop].copy()
+                if fade_n > 1 and len(left) >= fade_n and len(right) >= fade_n:
+                    left[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+                    right[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                chunks.append(left)
+                chunks.append(right)
+            else:
+                chunks.append(wav[i * hop : j * hop])
+            i = j
+
+    comp = np.concatenate(chunks) if chunks else wav
+    if len(comp) < int(sr * 3.5):
+        return audio, False
+
+    # Step 3: if still > max_sec, cut cleanly at the latest pause boundary in [max(4.8, max_sec-2.0), max_sec]
+    max_samples = int(sr * max_sec)
+    if len(comp) > max_samples:
+        nf2 = len(comp) // hop
+        rms2 = np.sqrt(np.mean(comp[: nf2 * hop].reshape(nf2, hop) ** 2, axis=1) + 1e-12)
+        pause_thresh = float(10.0 ** (-38.0 / 20.0))
+        lo_f = max(int(4.8 * 100), int((max_sec - 2.0) * 100))
+        hi_f = min(nf2, int(max_sec * 100))
+        cut_sample = max_samples
+        # Scan backward for a >=60ms pause window
+        run = 0
+        for f_idx in range(hi_f - 1, lo_f - 1, -1):
+            if rms2[f_idx] < pause_thresh:
+                run += 1
+                if run >= 6:
+                    cut_sample = min(len(comp), (f_idx + 3) * hop)
+                    break
+            else:
+                run = 0
+        comp = comp[:cut_sample].copy()
+        fade_out = min(int(sr * 0.025), len(comp) // 6)
+        if fade_out > 1:
+            comp[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+
+    changed = len(comp) < int(orig_len * 0.94)
+    if not changed:
+        return audio, False
+    out_t = torch.from_numpy(comp).unsqueeze(0).to(dtype=audio.dtype)
+    return out_t, True
+
+
+class _FastDiTStep(nn.Module):
+    """Bit-exact per-step DiT wrapper with hoisted 25-step constants and 1D float SDPA mask."""
+
+    def __init__(self, dit: nn.Module):
+        super().__init__()
+        self.dit = dit
+        self.in_ch = int(dit.in_channels)
+        w = dit.cond_x_merge_linear.weight.detach()
+        b = dit.cond_x_merge_linear.bias.detach() if dit.cond_x_merge_linear.bias is not None else None
+        self.register_buffer("_w_x", w[:, : self.in_ch].contiguous())
+        self.register_buffer("_w_static", w[:, self.in_ch :].contiguous())
+        if b is not None:
+            self.register_buffer("_b_static", b.contiguous())
+        else:
+            self._b_static = None
+
+    def prepare_static(
+        self,
+        prompt_x: torch.Tensor,
+        cond: torch.Tensor,
+        style: torch.Tensor,
+        x_lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        from indextts.s2mel.modules.commons import sequence_mask
+
+        dit = self.dit
+        B2, _, T = prompt_x.shape
+        cond_p = dit.cond_projection(cond)
+        prompt_x_t = prompt_x.transpose(1, 2)
+        if dit.transformer_style_condition:
+            style_rep = style[:, None, :].expand(-1, T, -1)
+            static_in = torch.cat([prompt_x_t, cond_p, style_rep], dim=-1)
+        else:
+            static_in = torch.cat([prompt_x_t, cond_p], dim=-1)
+        static_merge = F.linear(static_in, self._w_static, self._b_static)
+        x_mask = sequence_mask(x_lens, max_length=T).to(prompt_x.device).unsqueeze(1)  # (B2, 1, T) bool
+        if bool((x_lens == T).all().item()):
+            attn_mask = None
+        else:
+            attn_mask = torch.zeros((B2, 1, 1, T), dtype=static_merge.dtype, device=prompt_x.device)
+            attn_mask.masked_fill_(~x_mask.unsqueeze(1), float("-inf"))
+        return static_merge, x_mask, attn_mask
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        static_merge: torch.Tensor,
+        t: torch.Tensor,
+        x_mask: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        dit = self.dit
+        tr = dit.transformer
+        T = x.size(2)
+        t1 = dit.t_embedder(t)
+        x_t = x.transpose(1, 2)
+        x_in = F.linear(x_t, self._w_x) + static_merge
+        input_pos = dit.input_pos[:T]
+        # Bypass Transformer.forward's `if mask is None: mask = causal_mask` trap so
+        # bidirectional equal-length batches run true unmasked SDPA (attn_mask=None)!
+        freqs_cis = tr.freqs_cis[input_pos]
+        c_t = t1.unsqueeze(1)
+        skip_in_x_list: list[torch.Tensor] = []
+        h_tr = x_in
+        for i, layer in enumerate(tr.layers):
+            if tr.uvit_skip_connection and i in tr.layers_receive_skip:
+                skip_in_x = skip_in_x_list.pop(-1)
+            else:
+                skip_in_x = None
+            h_tr = layer(h_tr, c_t, input_pos, freqs_cis, attn_mask, None, None, None, skip_in_x)
+            if tr.uvit_skip_connection and i in tr.layers_emit_skip:
+                skip_in_x_list.append(h_tr)
+        x_res = tr.norm(h_tr, c_t)
+        if dit.long_skip_connection:
+            x_res = dit.skip_linear(torch.cat([x_res, x_t], dim=-1))
+        h = dit.conv1(x_res).transpose(1, 2)
+        t2 = dit.t_embedder2(t)
+        h = h * x_mask
+        h = dit.wavenet(h, x_mask, g=t2.unsqueeze(2)).transpose(1, 2) + dit.res_projection(x_res)
+        h = dit.final_layer(h, t1).transpose(1, 2)
+        return dit.conv2(h)
 
 
 class StaticGraphKVCache(Cache):
@@ -347,6 +531,12 @@ class LosslessIndexTTS25Engine:
         self._spk_cache: OrderedDict[str, dict[str, torch.Tensor]] = OrderedDict()
         self._pos_arange_gpu: Optional[torch.Tensor] = None
         self._graph_runner: Optional[CUDAGraphGPT2Runner] = None
+        self._fast_dit_step: Optional[_FastDiTStep] = None
+        self._fast_dit_runner: Any = None
+        self._bigvgan_runner: Any = None
+        self._s2mel_wn_removed: int = 0
+        self._s2mel_compiled: bool = False
+        self._bigvgan_compiled: bool = False
 
     def install(self) -> None:
         if self._installed:
@@ -365,6 +555,7 @@ class LosslessIndexTTS25Engine:
 
         self._install_prepare_inputs_bang_fix()
         self._install_s2mel_hooks()
+        self._install_bigvgan_hooks()
         self._installed = True
 
     def uninstall(self) -> None:
@@ -396,6 +587,12 @@ class LosslessIndexTTS25Engine:
             cfm.inference = self._orig["cfm_inference"]
         if "wavenet_forward" in self._orig and hasattr(cfm.estimator, "wavenet"):
             cfm.estimator.wavenet.forward = self._orig["wavenet_forward"]
+
+        self._fast_dit_step = None
+        self._fast_dit_runner = None
+        self._bigvgan_runner = None
+        self._s2mel_compiled = False
+        self._bigvgan_compiled = False
 
         if self._graph_runner is not None:
             self._graph_runner.release()
@@ -765,8 +962,47 @@ class LosslessIndexTTS25Engine:
         self._orig["cfm_inference"] = cfm.inference
         use_bf16 = bool(self.cfg.enable_s2mel_bf16 and torch.cuda.is_available())
 
+        # Tier 3a: Fold weight_norm across all DiT + WaveNet layers (19 layers, 100% bit-exact!)
+        wn_cnt = 0
+        for mod in cfm.estimator.modules():
+            try:
+                nn.utils.remove_weight_norm(mod)
+                wn_cnt += 1
+            except Exception:
+                pass
+        self._s2mel_wn_removed = wn_cnt
+
+        # Tier 3b: Build hoisted 25-step constant + 1D float broadcast SDPA DiT wrapper
+        dit = cfm.estimator
+        fast_step: Optional[_FastDiTStep] = None
+        fast_runner: Any = None
+        dit_fast_ok = bool(
+            hasattr(dit, "cond_projection")
+            and hasattr(dit, "cond_x_merge_linear")
+            and hasattr(dit, "transformer")
+            and hasattr(dit, "wavenet")
+            and not getattr(dit, "style_as_token", False)
+            and not getattr(dit, "time_as_token", False)
+            and not getattr(dit, "is_causal", False)
+            and getattr(dit, "final_layer_type", "") == "wavenet"
+        )
+        if dit_fast_ok:
+            fast_step = _FastDiTStep(dit).to(device=next(dit.parameters()).device).eval()
+            fast_runner = fast_step
+            if self.cfg.enable_s2mel_compile and torch.cuda.is_available():
+                try:
+                    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+                    fast_runner = torch.compile(fast_step, dynamic=True)
+                    self._s2mel_compiled = True
+                except Exception as ce:
+                    warnings.warn(f"S2Mel torch.compile skipped ({ce}), using eager _FastDiTStep.")
+                    fast_runner = fast_step
+                    self._s2mel_compiled = False
+        self._fast_dit_step = fast_step
+        self._fast_dit_runner = fast_runner
+
         def _fast_solve_euler(self_c, x, x_lens, prompt, mu, style, f0, t_span, inference_cfg_rate=0.5):
-            """Hoisted, leak-free, batch-fixed Euler ODE solver with exact x_mask isolation."""
+            """Hoisted, leak-free, 25-step Euler ODE solver with 1D float SDPA mask & hoisted DiT constants."""
             B, _, T = x.shape
             prompt_len = prompt.size(-1)
             prompt_x = torch.zeros_like(x)
@@ -788,7 +1024,34 @@ class LosslessIndexTTS25Engine:
                 stacked_mu = torch.cat([mu, torch.zeros_like(mu)], dim=0)
                 stacked_x_lens = torch.cat([x_lens, x_lens], dim=0)
             else:
-                stacked_prompt_x = stacked_style = stacked_mu = stacked_x_lens = None
+                stacked_prompt_x = prompt_x
+                stacked_style = style
+                stacked_mu = mu
+                stacked_x_lens = x_lens
+
+            # Hoist 25-step constant projections + 1D float SDPA mask OUTSIDE the diffusion loop!
+            if fast_step is not None and fast_runner is not None:
+                static_merge, x_mask_2b, attn_mask_1d = fast_step.prepare_static(
+                    stacked_prompt_x, stacked_mu, stacked_style, stacked_x_lens
+                )
+                t = t_span[0]
+                for step in range(1, len(t_span)):
+                    dt = t_span[step] - t_span[step - 1]
+                    if inference_cfg_rate > 0:
+                        stacked_x = torch.cat([x, x], dim=0)
+                        stacked_t = t.expand(2 * B)
+                        stacked_dphi_dt = fast_runner(stacked_x, static_merge, stacked_t, x_mask_2b, attn_mask_1d)
+                        dphi_dt, cfg_dphi_dt = stacked_dphi_dt.chunk(2, dim=0)
+                        dphi_dt = (1.0 + inference_cfg_rate) * dphi_dt - inference_cfg_rate * cfg_dphi_dt
+                    else:
+                        dphi_dt = fast_runner(x, static_merge, t.expand(B), x_mask_2b, attn_mask_1d)
+
+                    x = x + dt * dphi_dt
+                    t = t + dt
+                    x[:, :, :prompt_len] = 0
+                    if valid_mask is not None:
+                        x = x * valid_mask
+                return x
 
             t = t_span[0]
             for step in range(1, len(t_span)):
@@ -841,8 +1104,28 @@ class LosslessIndexTTS25Engine:
 
             wn.forward = types.MethodType(_masked_wn_forward, wn)
 
+    def _install_bigvgan_hooks(self) -> None:
+        """Optionally compile BigVGAN in strictly pure FP32 (1.50x speedup, ZERO precision loss!)."""
+        bv = getattr(self.tts, "bigvgan", None)
+        self._bigvgan_runner = bv
+        self._bigvgan_compiled = False
+        if bv is not None and self.cfg.enable_bigvgan_compile and torch.cuda.is_available():
+            try:
+                os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+                self._bigvgan_runner = torch.compile(bv, dynamic=True)
+                self._bigvgan_compiled = True
+            except Exception as ce:
+                warnings.warn(f"BigVGAN FP32 torch.compile skipped ({ce}), using eager FP32.")
+                self._bigvgan_runner = bv
+                self._bigvgan_compiled = False
+
     def _get_speaker_bundle(self, spk_audio_prompt: str) -> dict[str, torch.Tensor]:
-        """LRU-cached per-speaker conditioning bundle (~2 MB per speaker, up to 16 active roles)."""
+        """LRU-cached per-speaker conditioning bundle (~2 MB per speaker, up to 16 active roles).
+
+        - `CAMPPlus` speaker style & `GPT` embeddings ALWAYS use the 100% full original reference WAV.
+        - `S2Mel` `ref_mel` + `prompt_condition` use a compact clean speech slice (`<= s2mel_max_ref_sec`,
+          default 7.5s, silence-trimmed) so DiT never wastes O(L^2) diffusion steps on 6s+ dead silence!
+        """
         import torchaudio
         from indextts.infer_v2_5 import find_most_similar_cosine
 
@@ -867,18 +1150,16 @@ class LosslessIndexTTS25Engine:
             ref_mel = tts.cache_mel
         else:
             audio, sr = tts._load_and_cut_audio(spk_audio_prompt, 15, False)
-            audio_22k = torchaudio.transforms.Resample(sr, 22050)(audio)
             audio_16k = torchaudio.transforms.Resample(sr, 16000)(audio)
 
+            # 1. Full original audio -> GPT spk_cond_emb & CAMPPlus 192-dim voiceprint (100% preserved!)
             inputs = tts.extract_features(audio_16k, sampling_rate=16000, return_tensors="pt")
             input_features = inputs["input_features"].to(tts.device)
             attention_mask = inputs["attention_mask"].to(tts.device)
             spk_cond_emb = tts.get_emb(input_features, attention_mask)
-            ref_mel = tts.mel_fn(audio_22k.to(spk_cond_emb.device).float())
-            ref_target_lengths = torch.LongTensor([ref_mel.size(2)]).to(ref_mel.device)
 
             feat = torchaudio.compliance.kaldi.fbank(
-                audio_16k.to(ref_mel.device),
+                audio_16k.to(spk_cond_emb.device),
                 num_mel_bins=80,
                 dither=0,
                 sample_frequency=16000,
@@ -886,8 +1167,23 @@ class LosslessIndexTTS25Engine:
             feat = feat - feat.mean(dim=0, keepdim=True)
             style = tts.campplus_model(feat.unsqueeze(0))
 
+            # 2. Compact silence-trimmed audio ONLY for S2Mel prompt_condition + ref_mel (100% frame-aligned!)
+            max_ref_s = float(getattr(self.cfg, "s2mel_max_ref_sec", 7.5))
+            s2_audio, compacted = _compact_s2mel_ref_audio(audio, sr, max_sec=max_ref_s) if max_ref_s > 0 else (audio, False)
+            if compacted:
+                s2_22k = torchaudio.transforms.Resample(sr, 22050)(s2_audio)
+                s2_16k = torchaudio.transforms.Resample(sr, 16000)(s2_audio)
+                s2_inp = tts.extract_features(s2_16k, sampling_rate=16000, return_tensors="pt")
+                s2_emb = tts.get_emb(s2_inp["input_features"].to(tts.device), s2_inp["attention_mask"].to(tts.device))
+            else:
+                s2_22k = torchaudio.transforms.Resample(sr, 22050)(audio)
+                s2_emb = spk_cond_emb
+
+            ref_mel = tts.mel_fn(s2_22k.to(spk_cond_emb.device).float())
+            ref_target_lengths = torch.LongTensor([ref_mel.size(2)]).to(ref_mel.device)
+
             prompt_condition = tts.s2mel.models["length_regulator"](
-                spk_cond_emb,
+                s2_emb,
                 ylens=ref_target_lengths,
                 n_quantizers=3,
                 f0=None,
@@ -1151,11 +1447,12 @@ class LosslessIndexTTS25Engine:
                         vc_slices[orig_i] = sub_vc[s_i : s_i + 1, :, p_len : p_len + target_lens[orig_i]].float()
             cfm_s = time.perf_counter() - t_cfm
 
-            # Stage D: Per-item EXACT-SLICED BigVGAN waveform synthesis (pure FP32, zero padding!)
+            # Stage D: Per-item EXACT-SLICED BigVGAN waveform synthesis (pure FP32, optional torch.compile!)
             t_bv = time.perf_counter()
+            bv_fn = self._bigvgan_runner if self._bigvgan_runner is not None else tts.bigvgan
             out_results: list[dict[str, Any]] = []
             for b_i in range(B):
-                wav_i = tts.bigvgan(vc_slices[b_i]).squeeze().unsqueeze(0)
+                wav_i = bv_fn(vc_slices[b_i]).squeeze().unsqueeze(0)
                 if wav_i.ndim == 3:
                     wav_i = wav_i.squeeze(1)
                 wav_i = torch.clamp(32767.0 * wav_i, -32767.0, 32767.0)

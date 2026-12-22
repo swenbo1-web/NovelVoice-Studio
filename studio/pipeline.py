@@ -301,17 +301,29 @@ def _ensure_voices(
     chars = get_characters(book_id)
     voices_dir = PROJECTS_DIR / book_id / "voices"
     voices_dir.mkdir(parents=True, exist_ok=True)
+    with tx() as conn:
+        seg_counts = {
+            r["speaker"]: int(r["cnt"])
+            for r in conn.execute(
+                "SELECT speaker, COUNT(*) AS cnt FROM segments WHERE book_id = ? GROUP BY speaker",
+                (book_id,),
+            ).fetchall()
+        }
 
     tasks = []
     existing_refs = []
     for c in chars:
         ref = c.get("ref_audio_path")
+        seg_cnt = seg_counts.get(c["name"], 0)
+        is_core = (c["name"] == "旁白") or (seg_cnt >= 10)
         force = force_char_ids is not None and c["id"] in force_char_ids
         if not force and ref and Path(ref).is_file():
             existing_refs.append({
                 "name": c["name"],
                 "wav": ref,
                 "is_narrator": c["name"] == "旁白",
+                "is_core": is_core,
+                "seg_count": seg_cnt,
             })
         if needed_names is not None and c["name"] not in needed_names and c["name"] != "旁白":
             continue
@@ -328,6 +340,8 @@ def _ensure_voices(
                 "name": c["name"],
                 "wav": out_wav,
                 "is_narrator": c["name"] == "旁白",
+                "is_core": is_core,
+                "seg_count": seg_cnt,
             })
             continue
         tasks.append(
@@ -336,8 +350,10 @@ def _ensure_voices(
                 "name": c["name"],
                 "gender": c.get("gender", "unknown"),
                 "age_group": c.get("age_group", "adult"),
-                "voice_desc": c["voice_desc"] or "自然清晰的中文播音声音，咬字清楚，语速适中",
+                "voice_desc": c["voice_desc"] or "自然清晰的现代都市对话声音，吐字清楚，语速适中",
                 "out_wav": out_wav,
+                "is_core": is_core,
+                "seg_count": seg_cnt,
             }
         )
 

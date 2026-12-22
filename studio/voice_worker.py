@@ -104,12 +104,18 @@ def _analyze_wav(wav: np.ndarray, sr: int, campplus) -> dict[str, Any]:
     }
 
 
-def _eval_similarity(emb: torch.Tensor | None, refs: list[dict[str, Any]], is_narrator: bool) -> tuple[float, float, str]:
+def _eval_similarity(
+    emb: torch.Tensor | None,
+    refs: list[dict[str, Any]],
+    is_narrator: bool,
+) -> tuple[float, float, str, float, str]:
     if emb is None or not refs:
-        return 0.0, 0.0, ""
+        return 0.0, 0.0, "", 0.0, ""
     sim_narr = 0.0
-    max_other = 0.0
-    closest = ""
+    max_core = 0.0
+    closest_core = ""
+    max_all = 0.0
+    closest_all = ""
     for ref in refs:
         r_emb = ref.get("emb")
         if r_emb is None:
@@ -118,10 +124,13 @@ def _eval_similarity(emb: torch.Tensor | None, refs: list[dict[str, Any]], is_na
         if ref.get("is_narrator") and not is_narrator:
             if s > sim_narr:
                 sim_narr = s
-        if s > max_other:
-            max_other = s
-            closest = ref["name"]
-    return sim_narr, max_other, closest
+        if s > max_all:
+            max_all = s
+            closest_all = ref["name"]
+        if ref.get("is_core", True) and s > max_core:
+            max_core = s
+            closest_core = ref["name"]
+    return sim_narr, max_core, closest_core, max_all, closest_all
 
 
 def main():
@@ -130,8 +139,10 @@ def main():
     parser.add_argument("--repo-dir", default=str(_BASE_DIR / "repos" / "index-tts"))
     parser.add_argument("--campplus-ckpt", default=str(_BASE_DIR / "models" / "indextts2" / "hf_cache" / "campplus_cn_common.bin"))
     parser.add_argument("--existing-voices-json", default="")
-    parser.add_argument("--max-sim-narrator", type=float, default=0.58)
-    parser.add_argument("--max-sim-other", type=float, default=0.62)
+    parser.add_argument("--max-sim-narrator", type=float, default=0.62)
+    parser.add_argument("--max-sim-other", type=float, default=0.72)
+    parser.add_argument("--max-sim-minor-core", type=float, default=0.76)
+    parser.add_argument("--max-sim-minor-narrator", type=float, default=0.65)
     parser.add_argument("--min-f0-std", type=float, default=32.0)
     parser.add_argument("--candidates", type=int, default=1)
     parser.add_argument("--tasks-json", required=True)
@@ -160,6 +171,7 @@ def main():
                     refs.append({
                         "name": r.get("name", ""),
                         "is_narrator": bool(r.get("is_narrator", False)),
+                        "is_core": bool(r.get("is_core", True)),
                         "emb": st["emb"],
                         "f0_med": st["f0_med"],
                     })
@@ -196,9 +208,11 @@ def main():
         out_wav = task["out_wav"]
         skip_guard = bool(task.get("skip_acoustic_guard", False))
         is_narrator = (name == "旁白")
+        is_core = bool(task.get("is_core", True)) or is_narrator
         is_gentle_or_elder = any(k in f"{name} {raw_desc}" for k in ("旁白", "母", "妈", "虚弱", "老年", "温和"))
         female = is_female_voice(name, gender, raw_desc)
         norm_gender = "female" if female else "male"
+        allow_high_male = any(k in f"{name} {raw_desc}" for k in ("少年", "孩", "童", "尖"))
 
         base_prompt = raw_desc if skip_guard else build_voicedesign_prompt(name, norm_gender, age_group, raw_desc)
         sample_text = task.get("sample_text") or pick_audition_text(name, norm_gender, raw_desc)
@@ -221,11 +235,11 @@ def main():
                 wav, cleaned_gaps = clean_ref_audio_breaths(wav, sr)
                 st = _analyze_wav(wav, sr, campplus)
                 sf.write(cand_path, wav, sr)
-                sim_narr, max_other, closest = _eval_similarity(st["emb"], refs, is_narrator)
+                sim_narr, max_core, closest_core, max_all, closest_all = _eval_similarity(st["emb"], refs, is_narrator)
                 print(
                     f"[VoiceWorker] ({idx}/{len(tasks)}) {name} cand{c_idx+1}: dur={st['dur']:.2f}s "
-                    f"f0={st['f0_med']:.0f}Hz(±{st['f0_std']:.0f}) max_sim={max_other:.2f}({closest}) "
-                    f"debreath={len(cleaned_gaps)} gen={time.perf_counter()-t1:.1f}s",
+                    f"f0={st['f0_med']:.0f}Hz(±{st['f0_std']:.0f}) core_sim={max_core:.2f}({closest_core}) "
+                    f"max_sim={max_all:.2f}({closest_all}) debreath={len(cleaned_gaps)} gen={time.perf_counter()-t1:.1f}s",
                     flush=True,
                 )
                 cand_list.append({
@@ -237,8 +251,8 @@ def main():
                     "f0_med": round(st["f0_med"], 1),
                     "f0_std": round(st["f0_std"], 1),
                     "sim_narrator": round(sim_narr, 3),
-                    "max_sim": round(max_other, 3),
-                    "closest_name": closest,
+                    "max_sim": round(max_all, 3),
+                    "closest_name": closest_all,
                     "prompt_used": prompt,
                 })
             results.append({
@@ -250,8 +264,10 @@ def main():
             })
             continue
 
-        # Standard guarded generation mode (up to 3 attempts, picks best acoustic separation + vitality)
-        max_attempts = 2 if skip_guard else 3
+        # Tiered guarded generation mode: core cast strict (up to 3 tries), minor NPCs relaxed (up to 2 tries)
+        max_attempts = 2 if (skip_guard or not is_core) else 3
+        narr_limit = min(args.max_sim_narrator, 0.58) if is_core else args.max_sim_minor_narrator
+        core_limit = min(args.max_sim_other, 0.70) if is_core else args.max_sim_minor_core
         best_score = -1e9
         best_wav = None
         best_sr = 24000
@@ -283,30 +299,35 @@ def main():
                     )
                     break
 
-                sim_narr, max_other, closest = _eval_similarity(st["emb"], refs, is_narrator)
-                worst_sim = max(sim_narr, max_other)
-                score = -worst_sim * 2.0 + min(st["f0_std"], 120.0) / 240.0
+                sim_narr, max_core, closest_core, max_all, closest_all = _eval_similarity(st["emb"], refs, is_narrator)
+                if female:
+                    pitch_ok = st["f0_med"] >= 150.0
+                else:
+                    pitch_ok = allow_high_male or (st["f0_med"] <= 215.0)
+                worst_sim = max(sim_narr, max_core)
+                score = (-2.0 if not pitch_ok else 0.0) - worst_sim * 2.0 + min(st["f0_std"], 120.0) / 240.0
                 if score > best_score:
                     best_score = score
                     best_wav, best_sr = wav, sr
                     best_meta = {
                         **st,
                         "sim_narr": sim_narr,
-                        "max_other": max_other,
-                        "closest": closest,
+                        "max_other": max_core,
+                        "closest": closest_core or closest_all,
                         "prompt": prompt,
                     }
 
-                sim_ok = (is_narrator or sim_narr <= args.max_sim_narrator) and (max_other <= args.max_sim_other)
+                sim_ok = (is_narrator or sim_narr <= narr_limit) and (max_core <= core_limit)
                 f0_ok = is_gentle_or_elder or (st["f0_std"] >= args.min_f0_std)
+                tier_tag = "core" if is_core else "npc"
                 print(
-                    f"[VoiceWorker] ({idx}/{len(tasks)}) {name} try {attempt+1}/{max_attempts}: "
-                    f"dur={st['dur']:.2f}s f0={st['f0_med']:.0f}Hz(±{st['f0_std']:.0f}) "
-                    f"sim_narr={sim_narr:.2f} max_sim={max_other:.2f}({closest}) "
-                    f"pass={'YES' if (sim_ok and f0_ok) else 'RETRY'} gen={time.perf_counter()-t1:.1f}s",
+                    f"[VoiceWorker] ({idx}/{len(tasks)}) {name}[{tier_tag}/{norm_gender[0]}] try {attempt+1}/{max_attempts}: "
+                    f"dur={st['dur']:.2f}s f0={st['f0_med']:.0f}Hz(±{st['f0_std']:.0f}) pitch={'OK' if pitch_ok else 'BAD'} "
+                    f"sim_narr={sim_narr:.2f} core_sim={max_core:.2f}({closest_core}) all={max_all:.2f}({closest_all}) "
+                    f"pass={'YES' if (sim_ok and f0_ok and pitch_ok) else 'RETRY'} gen={time.perf_counter()-t1:.1f}s",
                     flush=True,
                 )
-                if sim_ok and f0_ok:
+                if sim_ok and f0_ok and pitch_ok:
                     break
             except Exception as e:
                 last_err = str(e)
@@ -319,6 +340,7 @@ def main():
                 refs.append({
                     "name": name,
                     "is_narrator": is_narrator,
+                    "is_core": is_core,
                     "emb": best_meta["emb"],
                     "f0_med": best_meta.get("f0_med", 0.0),
                 })

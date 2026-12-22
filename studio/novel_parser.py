@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from .db import get_chapter, get_characters, get_segments, tx
 from .llm_manager import StrataManager
-from .voice_blueprint import build_voicedesign_prompt
+from .voice_blueprint import build_voicedesign_prompt, infer_gender_hint, is_female_voice
 
 PUNCT_STRIP_RE = re.compile(r"[\s，。！？；：、“”‘’「」『』（）()【】《》…—\-·.,!?;:'\"`~]+")
 QUOTE_SPLIT_RE = re.compile(r"(“[^”]+”|「[^」]+」)")
@@ -170,7 +170,8 @@ def _deduplicate_voice_desc(
     if max_sim < threshold:
         return desc, False
 
-    pool = FEMALE_TIMBRE_POOL if gender == "female" else MALE_TIMBRE_POOL
+    eff_female = (gender == "female") or (gender == "unknown" and is_female_voice("", gender, desc))
+    pool = FEMALE_TIMBRE_POOL if eff_female else MALE_TIMBRE_POOL
     chosen_key, chosen_text = pool[0]
     min_hits = 999999
     for key, text in pool:
@@ -703,7 +704,49 @@ def parse_chapter(
 
                 cname = _clean_char_name(cname)
                 aliases = [a for a in (_clean_char_name(x) for x in aliases) if a and a != cname]
-                if not cname or cname in ("旁白", "未知角色") or cname in char_map:
+                if not cname or cname in ("旁白", "未知角色"):
+                    continue
+                if gender == "unknown":
+                    gender = infer_gender_hint(cname, vdesc)
+                if cname in char_map:
+                    canon_name = char_map[cname]
+                    existing_row = conn.execute(
+                        "SELECT id, gender, aliases_json, voice_desc, ref_audio_path "
+                        "FROM characters WHERE book_id = ? AND name = ?",
+                        (book_id, canon_name),
+                    ).fetchone()
+                    if existing_row is not None:
+                        ex_g = existing_row["gender"] or "unknown"
+                        ex_vd = existing_row["voice_desc"] or ""
+                        ex_ref = existing_row["ref_audio_path"]
+                        is_generic = ex_vd.startswith("自然清晰的现代都市角色声音（") or not ex_vd.strip()
+                        if ex_g == "unknown" and (not ex_ref or is_generic):
+                            new_g = gender if gender != "unknown" else infer_gender_hint(canon_name, vdesc)
+                            new_vd = vdesc or (
+                                "24岁清甜灵动的现代都市女声，语调起伏鲜活，吐字轻快"
+                                if new_g == "female"
+                                else "25岁清朗干净、带少年松弛感的都市男声，音色偏亮"
+                            )
+                            new_vd = build_voicedesign_prompt(canon_name, new_g, age_group, new_vd)
+                            new_vd, was_deduped = _deduplicate_voice_desc(
+                                new_vd, new_g, existing_descs_by_gender.get(new_g, [])
+                            )
+                            if was_deduped:
+                                deduped_voices += 1
+                                new_vd = build_voicedesign_prompt(canon_name, new_g, age_group, new_vd)
+                            try:
+                                cur_aliases = json.loads(existing_row["aliases_json"] or "[]")
+                            except Exception:
+                                cur_aliases = []
+                            merged_aliases = list(dict.fromkeys([*cur_aliases, *aliases]))
+                            conn.execute(
+                                "UPDATE characters SET gender = ?, age_group = ?, voice_desc = ?, aliases_json = ? WHERE id = ?",
+                                (new_g, age_group, new_vd, json.dumps(merged_aliases, ensure_ascii=False), existing_row["id"]),
+                            )
+                            existing_descs_by_gender.setdefault(new_g, []).append(new_vd)
+                            for a in aliases:
+                                char_map[a] = canon_name
+                            log(f"Upgraded unknown char '{canon_name}' -> gender={new_g}, desc={new_vd[:40]}")
                     continue
                 if not vdesc:
                     vdesc = (
@@ -763,14 +806,36 @@ def parse_chapter(
                     if spk == "旁白":
                         stype = "narrator"
                     elif spk not in char_map and spk != "未知角色":
+                        inferred_g = infer_gender_hint(spk, "")
+                        if inferred_g == "unknown":
+                            ctx_text = " ".join(
+                                win_items[j]["text"]
+                                for j in range(max(0, local_i - 1), min(len(win_items), local_i + 2))
+                            )
+                            has_she = "她" in ctx_text
+                            has_he = "他" in ctx_text
+                            if has_she and not has_he:
+                                inferred_g = "female"
+                            elif has_he and not has_she:
+                                inferred_g = "male"
+                        if inferred_g == "female":
+                            auto_vdesc = build_voicedesign_prompt(
+                                spk, "female", "adult", f"自然清晰的现代都市女性声音（{spk}），吐字清楚，语速适中"
+                            )
+                        elif inferred_g == "male":
+                            auto_vdesc = build_voicedesign_prompt(
+                                spk, "male", "adult", f"自然清晰的现代都市男性声音（{spk}），吐字清楚，语速适中"
+                            )
+                        else:
+                            auto_vdesc = f"自然清晰的现代都市角色声音（{spk}），吐字清楚，语速适中"
                         with tx() as conn:
                             conn.execute(
                                 """
                                 INSERT INTO characters(book_id, name, aliases_json, gender, age_group, voice_desc)
-                                VALUES(?, ?, '[]', 'unknown', 'adult', ?)
+                                VALUES(?, ?, '[]', ?, 'adult', ?)
                                 ON CONFLICT(book_id, name) DO NOTHING
                                 """,
-                                (book_id, spk, f"自然清晰的现代都市角色声音（{spk}），吐字清楚，语速适中"),
+                                (book_id, spk, inferred_g, auto_vdesc),
                             )
                         char_map[spk] = spk
                         new_chars_added += 1

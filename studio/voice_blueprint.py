@@ -10,12 +10,40 @@ from __future__ import annotations
 
 import re
 
-FEMALE_HINTS = ("女", "姐", "妹", "姨", "妈", "母", "娘", "姑", "婆", "千金", "御姐", "少女", "萝莉")
+FEMALE_HINTS = (
+    "女", "姐", "妹", "姨", "妈", "母", "娘", "姑", "婆", "千金", "御姐", "少女", "萝莉",
+    "妻", "太太", "夫人", "嫂", "小姐", "女士", "妇", "丫头", "女孩", "女生", "姑娘", "导购",
+    "闺蜜", "媳妇", "护士", "空姐",
+)
+MALE_HINTS = (
+    "男", "哥", "弟", "爸", "父", "爷", "叔", "伯", "舅", "公", "老爷", "老头", "壮汉", "汉子",
+    "少年", "小伙", "大叔", "大哥", "师傅", "先生", "老公", "丈夫",
+)
 ELDER_HINTS = ("老年", "老人", "奶奶", "爷爷", "外婆", "外公", "老太太", "老头", "六十", "七十", "55", "60", "65")
 MIDDLE_HINTS = ("中年", "父", "母", "妈", "爸", "姨", "大姐", "叔", "伯", "四十", "五十", "40", "45", "50", "38", "36")
 YOUNG_HINTS = ("少年", "少女", "萝莉", "学生", "小伙", "二十", "廿", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28")
 REGISTER_HINTS = ("音区", "高音", "中高音", "中低音", "低音区", "低沉", "清亮", "清脆", "脆甜", "沙哑", "烟嗓", "洪亮")
 PACE_HINTS = ("语速", "节奏", "利落", "轻快", "缓慢", "舒缓", "从容", "急促", "沉稳")
+
+
+def infer_gender_hint(name: str, raw_desc: str = "") -> str:
+    """Infer 'female', 'male', or 'unknown' from character name and voice description."""
+    desc = raw_desc or ""
+    if any(k in desc for k in ("女性", "女声", "少女", "御姐", "千金")):
+        return "female"
+    if any(k in desc for k in ("男性", "男声", "少年", "大叔", "大哥")):
+        return "male"
+    n = name or ""
+    if any(k in n for k in FEMALE_HINTS):
+        return "female"
+    if any(k in n for k in MALE_HINTS):
+        return "male"
+    combo = f"{n} {desc}"
+    if any(k in combo for k in FEMALE_HINTS):
+        return "female"
+    if any(k in combo for k in MALE_HINTS):
+        return "male"
+    return "unknown"
 
 
 def is_female_voice(name: str, gender: str = "", raw_desc: str = "") -> bool:
@@ -24,7 +52,12 @@ def is_female_voice(name: str, gender: str = "", raw_desc: str = "") -> bool:
         return True
     if g in ("male", "m", "男"):
         return False
-    combo = f"{name} {raw_desc}"
+    desc = raw_desc or ""
+    if any(k in desc for k in ("女性", "女声")):
+        return True
+    if any(k in desc for k in ("男性", "男声")):
+        return False
+    combo = f"{name} {desc}"
     return any(k in combo for k in FEMALE_HINTS)
 
 

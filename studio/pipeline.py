@@ -98,6 +98,7 @@ WORKER_NOISE_PATTERNS = (
     "trust_remote_code=True",
     "owner of the model architecture",
     "not the owner of the model architecture",
+    "@@VOICE_RESULT@@",
 )
 _FP_CACHE: dict[tuple[str, int, int], str] = {}
 INPUT_HASH_SCHEMA_VER = "prosody-hybrid-v6"
@@ -319,6 +320,16 @@ def _ensure_voices(
         if not force and ref and Path(ref).is_file():
             continue
         out_wav = str(voices_dir / f"char_{c['id']:04d}.wav")
+        # Auto-recover valid WAV already generated on disk before an earlier Stage 2 pause
+        if not force and Path(out_wav).is_file() and Path(out_wav).stat().st_size > 16000:
+            with tx() as conn:
+                conn.execute("UPDATE characters SET ref_audio_path = ? WHERE id = ?", (out_wav, c["id"]))
+            existing_refs.append({
+                "name": c["name"],
+                "wav": out_wav,
+                "is_narrator": c["name"] == "旁白",
+            })
+            continue
         tasks.append(
             {
                 "char_id": c["id"],
@@ -339,6 +350,18 @@ def _ensure_voices(
             in_json.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
             refs_json.write_text(json.dumps(existing_refs, ensure_ascii=False, indent=2), encoding="utf-8")
             def _on_voice_line(ln: str) -> None:
+                if ln.startswith("@@VOICE_RESULT@@ "):
+                    try:
+                        vp = json.loads(ln[len("@@VOICE_RESULT@@ "):])
+                        if vp.get("char_id") and vp.get("out_wav") and Path(vp["out_wav"]).is_file():
+                            with tx() as conn:
+                                conn.execute(
+                                    "UPDATE characters SET ref_audio_path = ? WHERE id = ?",
+                                    (vp["out_wav"], int(vp["char_id"])),
+                                )
+                    except Exception:
+                        pass
+                    return
                 if not job_id:
                     return
                 m = VOICE_PROG_RE.search(ln)

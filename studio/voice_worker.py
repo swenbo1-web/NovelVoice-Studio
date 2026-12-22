@@ -323,7 +323,7 @@ def main():
                     "f0_med": best_meta.get("f0_med", 0.0),
                 })
 
-        results.append({
+        res_item = {
             "char_id": char_id,
             "name": name,
             "out_wav": out_wav if ok else None,
@@ -337,7 +337,10 @@ def main():
             "prompt_used": best_meta.get("prompt", base_prompt),
             "ok": ok,
             "error": "" if ok else last_err,
-        })
+        }
+        results.append(res_item)
+        if ok:
+            print("@@VOICE_RESULT@@ " + json.dumps({"char_id": char_id, "name": name, "out_wav": out_wav}, ensure_ascii=False), flush=True)
 
     Path(args.out_json).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0

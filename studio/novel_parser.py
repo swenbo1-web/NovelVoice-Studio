@@ -245,7 +245,7 @@ S|20|d|苏清|急|0.21
    - 只有真正无引号的内心自问/心理念头才标 `m` 并填主角名；第三人称客观心理描写（如“林默自认为很从容…”、“这个女人并不像外表那么温和”）标 `n`（旁白）！
    - 80% 以上的旁白（n）必须标 平|0.0|！仅在极少数明确转折/氛围句给 0.08~0.14 的微弱情绪；叙述里强调的短引号词（如“债主”、“天价”）标 n、旁白。
 5. NC：仅列出本段新出现的说话角色（已在已知角色表中的不要重复；不要写旁白/未知角色）。绝不重复声线：核对下方「已知角色」，严禁同性别角色撞音（年龄段+音区+音质+语速）；严禁“播音腔/电台腔/广播剧腔”，要求像现代都市电视剧真实同期对白。
-6. S：每一行必须有一条。
+6. S：每一行必须有一条。标准角色名/说话人字段**只写纯角色名**（如“苏清”），严禁附带括号、性别、别名或冒号声线说明！
 7. 不要输出 P| 行：多音字与专有名词发音统一由本地确定性词典（pronunciation.py + pronunciation.json）控制，严禁模型自行注音。"""
 
 
@@ -400,11 +400,44 @@ def _normalize_pinyin_notes(raw: Any) -> dict[str, str]:
     return out
 
 
-def _resolve_alias(name: str, char_map: dict[str, str]) -> str:
-    n = (name or "").strip()
-    if not n:
+_CHAR_META_SUFFIX_RE = re.compile(r"[\(（\[【:：].*$")
+_CHAR_PAREN_CONTENT_RE = re.compile(r"[\(（]([^\)）]+)[\)）]")
+_NARRATOR_SYNONYMS = frozenset({"旁白", "叙述者", "作者", "旁白君", "解说"})
+
+
+def _clean_char_name(name: str) -> str:
+    """Strip LLM-copied metadata suffixes like `(f,小暖)` or `: 24岁...` to obtain the pure character name."""
+    s = (name or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^[-•·\s]+", "", s)
+    s = re.sub(r"^角色名\s*[=：:]\s*", "", s)
+    s = _CHAR_META_SUFFIX_RE.sub("", s).strip()
+    s = s.strip("“”\"'‘’「」『』《》")
+    if s in _NARRATOR_SYNONYMS:
         return "旁白"
-    return char_map.get(n, n)
+    return s
+
+
+def _resolve_alias(name: str, char_map: dict[str, str]) -> str:
+    raw = (name or "").strip()
+    if not raw:
+        return "旁白"
+    if raw in char_map:
+        return char_map[raw]
+    clean = _clean_char_name(raw)
+    if not clean:
+        return "旁白"
+    if clean in char_map:
+        return char_map[clean]
+    # Also inspect any aliases accidentally copied inside parentheses `(f,小暖/暖暖)`
+    m = _CHAR_PAREN_CONTENT_RE.search(raw)
+    if m:
+        for tok in re.split(r"[,，/、]", m.group(1)):
+            t = tok.strip()
+            if t and t not in ("m", "f", "male", "female", "男", "女", "?") and t in char_map:
+                return char_map[t]
+    return clean
 
 
 def merge_safe_short_narrations(segments: list[dict[str, Any]], max_merged_chars: int = 65) -> list[dict[str, Any]]:
@@ -440,14 +473,16 @@ def merge_safe_short_narrations(segments: list[dict[str, Any]], max_merged_chars
 
 def _format_char_table(chars: list[dict[str, Any]]) -> str:
     # Keep strictly stable id-ascending append-only ordering to maximize Strata KV prefix-cache hit rate!
+    # Avoid `Name(f,alias): desc` formatting that LLMs tend to copy verbatim into S| speaker fields.
     ordered = sorted(chars, key=lambda c: int(c.get("id", 0) or 0))
     lines = []
     for c in ordered[:60]:
+        cname = _clean_char_name(c["name"]) or c["name"]
         g = "m" if c.get("gender") == "male" else ("f" if c.get("gender") == "female" else "?")
-        aliases = "/".join(a for a in c.get("aliases", []) if a)
-        alias_str = f",{aliases}" if aliases else ""
+        aliases = "/".join(a for a in c.get("aliases", []) if a and a != cname)
+        alias_str = f" | 别名={aliases}" if aliases else ""
         desc = (c.get("voice_desc") or "").strip()[:24]
-        lines.append(f"- {c['name']}({g}{alias_str}): {desc}")
+        lines.append(f"- 角色名={cname} | 性别={g}{alias_str} | 声线={desc}")
     return "\n".join(lines) if lines else "（暂无已知角色）"
 
 
@@ -666,6 +701,8 @@ def parse_chapter(
                     aliases = [str(a).strip() for a in (nc.get("aliases") or []) if str(a).strip()]
                     vdesc = str(nc.get("voice_desc", "")).strip()
 
+                cname = _clean_char_name(cname)
+                aliases = [a for a in (_clean_char_name(x) for x in aliases) if a and a != cname]
                 if not cname or cname in ("旁白", "未知角色") or cname in char_map:
                     continue
                 if not vdesc:
@@ -722,6 +759,7 @@ def parse_chapter(
                     spk = "旁白"
                 else:
                     spk = _resolve_alias(raw_spk, char_map)
+                    spk = _clean_char_name(spk) or "旁白"
                     if spk == "旁白":
                         stype = "narrator"
                     elif spk not in char_map and spk != "未知角色":

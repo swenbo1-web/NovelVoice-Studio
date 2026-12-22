@@ -198,10 +198,16 @@ if ($OverwriteConfig -or -not (Test-Path $cfgPath)) {
             top_k = 20
             repetition_penalty = 8.0
             num_beams = 3
-            batch_size = 4
+            batch_size = 6
+            cfm_chunk_size = 4
+            chapter_window = 5
+            kv_graph_cap = 640
             max_batch_chars = 95
             max_len_ratio = 1.35
             kv_cache_opt = $true
+            cuda_graph = $true
+            chunk_flattening = $true
+            cross_speaker_gpt = $true
             s2mel_bf16 = $true
             tf32 = $true
         }

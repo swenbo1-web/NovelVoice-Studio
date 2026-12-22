@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,7 +30,13 @@ from .config import (
     INDEXTTS25_MODEL_DIR,
     INDEXTTS2_MODEL_DIR,
     INDEXTTS_BATCH_SIZE,
+    INDEXTTS_CFM_CHUNK_SIZE,
+    INDEXTTS_CHAPTER_WINDOW,
+    INDEXTTS_CHUNK_FLATTENING,
+    INDEXTTS_CROSS_SPEAKER_GPT,
+    INDEXTTS_CUDA_GRAPH,
     INDEXTTS_KV_CACHE_OPT,
+    INDEXTTS_KV_GRAPH_CAP,
     INDEXTTS_MAX_BATCH_CHARS,
     INDEXTTS_MAX_LEN_RATIO,
     INDEXTTS_NUM_BEAMS,
@@ -461,8 +468,27 @@ def _synth_segments_streaming(
     recent_gen: deque[float] = deque(maxlen=15)
     recent_rtf: deque[float] = deque(maxlen=15)
 
+    asm_lock = threading.Lock()
+    asm_futures: list[tuple[int, Future]] = []
+    asm_submitted: set[int] = set()
+    asm_pool = ThreadPoolExecutor(max_workers=1)
+
+    def _assemble_chapter_bg(cid_val: int) -> None:
+        nonlocal assembly_sec_total
+        try:
+            t_asm = time.perf_counter()
+            info = build_chapter_audio_and_timeline(book_id, cid_val, log_fn=log_fn)
+            dt_asm = time.perf_counter() - t_asm
+            with asm_lock:
+                assembly_sec_total += dt_asm
+                assembled_chapters.append(info)
+                assembled_ids.add(cid_val)
+            log_fn(f"✅ 第 {cid_val} 章已即时封装完成（{dt_asm:.1f}s），手机端现在即可局域网同步！")
+        except Exception as e:
+            log_fn(f"Chapter {cid_val} instant assembly warning: {e}")
+
     def on_seg_result(r: dict[str, Any]) -> None:
-        nonlocal first_seg_sec, assembly_sec_total
+        nonlocal first_seg_sec
         if first_seg_sec is None:
             first_seg_sec = round(time.perf_counter() - t_stage3, 2)
         sid = int(r["seg_id"])
@@ -505,96 +531,110 @@ def _synth_segments_streaming(
 
         if cid in pending_by_ch:
             pending_by_ch[cid].discard(sid)
-            if assemble_each_chapter and not pending_by_ch[cid] and failed_by_ch.get(cid, 0) == 0:
-                try:
-                    t_asm = time.perf_counter()
-                    info = build_chapter_audio_and_timeline(book_id, cid, log_fn=log_fn)
-                    assembly_sec_total += time.perf_counter() - t_asm
-                    assembled_chapters.append(info)
-                    assembled_ids.add(cid)
-                    log_fn(f"✅ 第 {cid} 章已即时封装完成，手机端现在即可局域网同步！")
-                except Exception as e:
-                    log_fn(f"Chapter {cid} instant assembly warning: {e}")
+            if assemble_each_chapter and not pending_by_ch[cid] and failed_by_ch.get(cid, 0) == 0 and cid not in asm_submitted:
+                asm_submitted.add(cid)
+                asm_futures.append((cid, asm_pool.submit(_assemble_chapter_bg, cid)))
 
     worker_metrics: dict[str, Any] = {}
-    if tasks:
-        model_dir = INDEXTTS25_MODEL_DIR if INDEXTTS_VERSION == "2.5" else INDEXTTS2_MODEL_DIR
-        cmd = [
-            INDEXTTS_PYTHON,
-            TTS_WORKER,
-            "--repo-dir",
-            INDEX_TTS_REPO,
-            "--model-dir",
-            model_dir,
-            "--version",
-            INDEXTTS_VERSION,
-            "--compile-min-segments",
-            str(INDEXTTS_TORCH_COMPILE_MIN_SEGMENTS),
-            "--temperature",
-            str(INDEXTTS_TEMPERATURE),
-            "--top-p",
-            str(INDEXTTS_TOP_P),
-            "--top-k",
-            str(INDEXTTS_TOP_K),
-            "--repetition-penalty",
-            str(INDEXTTS_REPETITION_PENALTY),
-            "--num-beams",
-            str(INDEXTTS_NUM_BEAMS),
-            "--batch-size",
-            str(INDEXTTS_BATCH_SIZE),
-            "--max-batch-chars",
-            str(INDEXTTS_MAX_BATCH_CHARS),
-            "--max-len-ratio",
-            str(INDEXTTS_MAX_LEN_RATIO),
-            "--tasks-json",
-            "",
-            "--out-json",
-            "",
-        ]
-        if not INDEXTTS_KV_CACHE_OPT:
-            cmd.append("--no-kv-cache-opt")
-        if not INDEXTTS_S2MEL_BF16:
-            cmd.append("--no-s2mel-bf16")
-        if not INDEXTTS_TF32:
-            cmd.append("--no-tf32")
-        if pron_json.is_file():
-            cmd.extend(["--book-pron-json", str(pron_json)])
-        if INDEXTTS_VERSION == "2.5" and INDEXTTS_USE_ACCEL:
-            cmd.append("--use-accel")
-        if INDEXTTS_VERSION == "2.5" and INDEXTTS_USE_TORCH_COMPILE:
-            cmd.append("--use-torch-compile")
-        if use_qwen_emo:
-            cmd.extend([
-                "--use-qwen-emo",
-                "--qwen-emo-dialogue-scale", str(INDEXTTS_QWEN_EMO_DIALOGUE_SCALE),
-                "--qwen-emo-narrator-scale", str(INDEXTTS_QWEN_EMO_NARRATOR_SCALE),
-            ])
-        elif emo_bank_has_wavs:
-            cmd.extend(["--emo-bank-dir", str(EMO_BANK_DIR)])
-        log_fn(
-            f"Stage 3: Synthesizing {len(tasks)} segment(s) with IndexTTS-{INDEXTTS_VERSION} "
-            f"(cached={skipped_by_hash}, batch={INDEXTTS_BATCH_SIZE}, kv_opt={INDEXTTS_KV_CACHE_OPT}, "
-            f"s2mel_bf16={INDEXTTS_S2MEL_BF16}, tf32={INDEXTTS_TF32}, "
-            f"qwen_emo={use_qwen_emo}, emo_bank={emo_bank_has_wavs})..."
-        )
-        with tempfile.TemporaryDirectory() as td:
-            in_json = Path(td) / "tts_tasks.json"
-            out_json = Path(td) / "tts_results.json"
-            met_json = Path(td) / "tts_metrics.json"
-            in_json.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
-            cmd[cmd.index("--tasks-json") + 1] = str(in_json)
-            cmd[cmd.index("--out-json") + 1] = str(out_json)
-            cmd.extend(["--metrics-json", str(met_json)])
-            _run_worker(
-                cmd,
-                log_fn,
-                job_id=job_id,
-                on_seg_result=on_seg_result,
+    try:
+        if tasks:
+            model_dir = INDEXTTS25_MODEL_DIR if INDEXTTS_VERSION == "2.5" else INDEXTTS2_MODEL_DIR
+            cmd = [
+                INDEXTTS_PYTHON,
+                TTS_WORKER,
+                "--repo-dir",
+                INDEX_TTS_REPO,
+                "--model-dir",
+                model_dir,
+                "--version",
+                INDEXTTS_VERSION,
+                "--compile-min-segments",
+                str(INDEXTTS_TORCH_COMPILE_MIN_SEGMENTS),
+                "--temperature",
+                str(INDEXTTS_TEMPERATURE),
+                "--top-p",
+                str(INDEXTTS_TOP_P),
+                "--top-k",
+                str(INDEXTTS_TOP_K),
+                "--repetition-penalty",
+                str(INDEXTTS_REPETITION_PENALTY),
+                "--num-beams",
+                str(INDEXTTS_NUM_BEAMS),
+                "--batch-size",
+                str(INDEXTTS_BATCH_SIZE),
+                "--cfm-chunk-size",
+                str(INDEXTTS_CFM_CHUNK_SIZE),
+                "--chapter-window",
+                str(INDEXTTS_CHAPTER_WINDOW),
+                "--kv-graph-cap",
+                str(INDEXTTS_KV_GRAPH_CAP),
+                "--max-batch-chars",
+                str(INDEXTTS_MAX_BATCH_CHARS),
+                "--max-len-ratio",
+                str(INDEXTTS_MAX_LEN_RATIO),
+                "--tasks-json",
+                "",
+                "--out-json",
+                "",
+            ]
+            if not INDEXTTS_KV_CACHE_OPT:
+                cmd.append("--no-kv-cache-opt")
+            if not INDEXTTS_CUDA_GRAPH:
+                cmd.append("--no-cuda-graph")
+            if not INDEXTTS_CHUNK_FLATTENING:
+                cmd.append("--no-chunk-flattening")
+            if not INDEXTTS_CROSS_SPEAKER_GPT:
+                cmd.append("--no-cross-speaker-gpt")
+            if not INDEXTTS_S2MEL_BF16:
+                cmd.append("--no-s2mel-bf16")
+            if not INDEXTTS_TF32:
+                cmd.append("--no-tf32")
+            if pron_json.is_file():
+                cmd.extend(["--book-pron-json", str(pron_json)])
+            if INDEXTTS_VERSION == "2.5" and INDEXTTS_USE_ACCEL:
+                cmd.append("--use-accel")
+            if INDEXTTS_VERSION == "2.5" and INDEXTTS_USE_TORCH_COMPILE:
+                cmd.append("--use-torch-compile")
+            if use_qwen_emo:
+                cmd.extend([
+                    "--use-qwen-emo",
+                    "--qwen-emo-dialogue-scale", str(INDEXTTS_QWEN_EMO_DIALOGUE_SCALE),
+                    "--qwen-emo-narrator-scale", str(INDEXTTS_QWEN_EMO_NARRATOR_SCALE),
+                ])
+            elif emo_bank_has_wavs:
+                cmd.extend(["--emo-bank-dir", str(EMO_BANK_DIR)])
+            log_fn(
+                f"Stage 3: Synthesizing {len(tasks)} segment(s) with IndexTTS-{INDEXTTS_VERSION} "
+                f"(cached={skipped_by_hash}, batch={INDEXTTS_BATCH_SIZE}, cfm_chunk={INDEXTTS_CFM_CHUNK_SIZE}, "
+                f"win={INDEXTTS_CHAPTER_WINDOW}, cuda_graph={INDEXTTS_CUDA_GRAPH}, "
+                f"flat={INDEXTTS_CHUNK_FLATTENING}, xspk={INDEXTTS_CROSS_SPEAKER_GPT}, "
+                f"s2mel_bf16={INDEXTTS_S2MEL_BF16})..."
             )
-            if met_json.is_file():
-                worker_metrics = json.loads(met_json.read_text(encoding="utf-8"))
-    else:
-        log_fn(f"Stage 3: All {skipped_by_hash} segment WAV(s) matched input_hash cache.")
+            with tempfile.TemporaryDirectory() as td:
+                in_json = Path(td) / "tts_tasks.json"
+                out_json = Path(td) / "tts_results.json"
+                met_json = Path(td) / "tts_metrics.json"
+                in_json.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
+                cmd[cmd.index("--tasks-json") + 1] = str(in_json)
+                cmd[cmd.index("--out-json") + 1] = str(out_json)
+                cmd.extend(["--metrics-json", str(met_json)])
+                _run_worker(
+                    cmd,
+                    log_fn,
+                    job_id=job_id,
+                    on_seg_result=on_seg_result,
+                )
+                if met_json.is_file():
+                    worker_metrics = json.loads(met_json.read_text(encoding="utf-8"))
+        else:
+            log_fn(f"Stage 3: All {skipped_by_hash} segment WAV(s) matched input_hash cache.")
+    finally:
+        for _, fut in asm_futures:
+            try:
+                fut.result()
+            except Exception:
+                pass
+        asm_pool.shutdown(wait=True)
 
     if done_counter["failed"]:
         raise RuntimeError(

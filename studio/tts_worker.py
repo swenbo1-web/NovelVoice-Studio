@@ -181,10 +181,16 @@ def main():
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--repetition-penalty", type=float, default=8.0)
     parser.add_argument("--num-beams", type=int, default=3)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=6)
+    parser.add_argument("--cfm-chunk-size", type=int, default=4)
+    parser.add_argument("--chapter-window", type=int, default=5)
+    parser.add_argument("--kv-graph-cap", type=int, default=640)
     parser.add_argument("--max-batch-chars", type=int, default=95)
     parser.add_argument("--max-len-ratio", type=float, default=1.35)
     parser.add_argument("--no-kv-cache-opt", action="store_true")
+    parser.add_argument("--no-cuda-graph", action="store_true")
+    parser.add_argument("--no-chunk-flattening", action="store_true")
+    parser.add_argument("--no-cross-speaker-gpt", action="store_true")
     parser.add_argument("--no-s2mel-bf16", action="store_true")
     parser.add_argument("--no-tf32", action="store_true")
     parser.add_argument("--metrics-json", default="")
@@ -351,9 +357,15 @@ def main():
     accel_engine: LosslessIndexTTS25Engine | None = None
     accel_cfg = AccelConfig(
         enable_kv_cache_opt=not args.no_kv_cache_opt,
+        enable_cuda_graph=not args.no_cuda_graph,
         enable_s2mel_bf16=not args.no_s2mel_bf16,
         enable_tf32=not args.no_tf32,
-        batch_size=max(1, min(6, int(args.batch_size))),
+        batch_size=max(1, min(8, int(args.batch_size))),
+        cfm_chunk_size=max(1, min(8, int(args.cfm_chunk_size))),
+        chapter_window=max(1, min(20, int(args.chapter_window))),
+        enable_chunk_flattening=not args.no_chunk_flattening,
+        enable_cross_speaker_gpt=not args.no_cross_speaker_gpt,
+        kv_graph_cap=max(256, min(1536, int(args.kv_graph_cap))),
         max_batch_chars=max(20, int(args.max_batch_chars)),
         max_len_ratio=max(1.0, float(args.max_len_ratio)),
         max_text_tokens_per_segment=100,
@@ -362,9 +374,10 @@ def main():
         accel_engine = LosslessIndexTTS25Engine(tts, accel_cfg)
         accel_engine.install()
         print(
-            f"[TTSWorker] Lossless accel active: batch={accel_cfg.batch_size}, "
-            f"kv_opt={accel_cfg.enable_kv_cache_opt}, s2mel_bf16={accel_cfg.enable_s2mel_bf16}, "
-            f"tf32={accel_cfg.enable_tf32}, max_chars={accel_cfg.max_batch_chars}",
+            f"[TTSWorker] Lossless accel active: batch={accel_cfg.batch_size}, cfm_chunk={accel_cfg.cfm_chunk_size}, "
+            f"win={accel_cfg.chapter_window}, cuda_graph={accel_engine._graph_runner is not None}, "
+            f"flat={accel_cfg.enable_chunk_flattening}, xspk={accel_cfg.enable_cross_speaker_gpt}, "
+            f"s2mel_bf16={accel_cfg.enable_s2mel_bf16}, tf32={accel_cfg.enable_tf32}",
             flush=True,
         )
 
@@ -462,39 +475,74 @@ def main():
                 )
                 mode_tag = f"vec:{emotion}({sum(eff_vec):.2f})" if eff_vec is not None else "natural"
 
-        batch_eligible = False
-        tok_tensor = None
-        tok_len = 0
+        parent_meta = {
+            "seg_id": seg_id,
+            "chapter_id": ch_id,
+            "clean_text": clean_text,
+            "text": infer_text,
+            "char_len": len(clean_text),
+            "spk_audio_prompt": spk_wav,
+            "emo_wav": emo_wav,
+            "emo_vector": eff_vec,
+            "emo_alpha": eff_alpha,
+            "duration_factor": dur_factor,
+            "mode_tag": mode_tag,
+            "out_wav": out_wav,
+            "input_hash": str(task.get("input_hash", "")),
+        }
+
+        tok_segs: list = []
         if accel_engine is not None and emo_wav is None:
             try:
                 tok_segs = accel_engine.tokenize_text(infer_text, lang="ZH")
-                if len(tok_segs) == 1:
-                    tok_tensor = tok_segs[0]
-                    tok_len = int(tok_tensor.shape[1])
-                    batch_eligible = len(clean_text) <= accel_cfg.max_batch_chars
             except Exception as te:
                 print(f"[TTSWorker] Tokenize fallback B=1 seg={seg_id}: {te}", flush=True)
 
-        prepared_items.append(
-            {
-                "seg_id": seg_id,
-                "chapter_id": ch_id,
-                "clean_text": clean_text,
-                "text": infer_text,
-                "char_len": len(clean_text),
-                "spk_audio_prompt": spk_wav,
-                "emo_wav": emo_wav,
-                "emo_vector": eff_vec,
-                "emo_alpha": eff_alpha,
-                "duration_factor": dur_factor,
-                "mode_tag": mode_tag,
-                "out_wav": out_wav,
-                "input_hash": str(task.get("input_hash", "")),
-                "tokens": tok_tensor,
-                "tok_len": tok_len,
-                "batch_eligible": batch_eligible,
-            }
-        )
+        if len(tok_segs) == 1:
+            t0_tok = tok_segs[0]
+            prepared_items.append(
+                {
+                    **parent_meta,
+                    "parent_meta": parent_meta,
+                    "tokens": t0_tok,
+                    "tok_len": int(t0_tok.shape[1]),
+                    "batch_eligible": True,
+                    "is_flattened_chunk": False,
+                    "chunk_idx": 0,
+                    "chunk_total": 1,
+                    "apply_fade": True,
+                }
+            )
+        elif len(tok_segs) > 1 and accel_engine is not None and accel_cfg.enable_chunk_flattening:
+            # Flatten long multi-chunk sentence into batch-eligible chunks (stitched with 200ms silence + single fade!)
+            for c_i, c_tok in enumerate(tok_segs):
+                prepared_items.append(
+                    {
+                        **parent_meta,
+                        "parent_meta": parent_meta,
+                        "tokens": c_tok,
+                        "tok_len": int(c_tok.shape[1]),
+                        "batch_eligible": True,
+                        "is_flattened_chunk": True,
+                        "chunk_idx": c_i,
+                        "chunk_total": len(tok_segs),
+                        "apply_fade": False,
+                    }
+                )
+        else:
+            prepared_items.append(
+                {
+                    **parent_meta,
+                    "parent_meta": parent_meta,
+                    "tokens": None,
+                    "tok_len": 0,
+                    "batch_eligible": False,
+                    "is_flattened_chunk": False,
+                    "chunk_idx": 0,
+                    "chunk_total": 1,
+                    "apply_fade": True,
+                }
+            )
 
     done_count = 0
 
@@ -667,16 +715,14 @@ def main():
         accel_engine.save_wav_tensor(wav_tensor, item["out_wav"], sr)
         return _check_wav(item["out_wav"], item["clean_text"])
 
-    if accel_engine is not None and not args.emo_bank_dir:
-        # Re-sort by exact BPE tok_len (after pronunciation tags) for optimal length-bucket packing
-        prepared_items.sort(
-            key=lambda it: (
-                int(it["chapter_id"]),
-                str(it["spk_audio_prompt"]),
-                0 if it["batch_eligible"] else 1,
-                int(it["tok_len"]),
-            )
-        )
+    distinct_chapters = len({int(it["chapter_id"]) for it in prepared_items})
+    eff_window = 1 if (distinct_chapters <= 2 or args.emo_bank_dir) else accel_cfg.chapter_window
+    eff_cross_spk = bool(
+        accel_cfg.enable_cross_speaker_gpt
+        and not args.emo_bank_dir
+        and accel_engine is not None
+        and getattr(tts.gpt, "spk_cond_mode", "") == "campplus"
+    )
 
     buckets = (
         build_length_buckets(
@@ -684,72 +730,84 @@ def main():
             batch_size=accel_cfg.batch_size,
             max_batch_chars=accel_cfg.max_batch_chars,
             max_len_ratio=accel_cfg.max_len_ratio,
+            chapter_window=eff_window,
+            enable_cross_speaker_gpt=eff_cross_spk,
         )
         if accel_engine is not None
         else [[it] for it in prepared_items]
     )
     if accel_engine is not None and buckets:
         multi_cnt = sum(1 for b in buckets if len(b) > 1)
+        xspk_cnt = sum(1 for b in buckets if len({x["spk_audio_prompt"] for x in b}) > 1)
+        flat_cnt = sum(1 for it in prepared_items if it.get("is_flattened_chunk"))
         avg_b = sum(len(b) for b in buckets) / len(buckets)
         print(
-            f"[TTSWorker] Bucket plan: {len(prepared_items)} segs -> {len(buckets)} batches "
-            f"(multi={multi_cnt}, avg_batch={avg_b:.2f})",
+            f"[TTSWorker] Bucket plan: {len(todo_tasks)} segs ({len(prepared_items)} chunks, flat={flat_cnt}) "
+            f"-> {len(buckets)} batches (multi={multi_cnt}, xspk={xspk_cnt}, win={eff_window}, avg_batch={avg_b:.2f})",
             flush=True,
         )
 
-    last_spk_wav = ""
-    last_ch_id: int | None = None
-    pending_io: list[tuple[dict, dict, Future]] = []
+    last_win_id: int | None = None
+    pending_io: list[tuple[dict, float, str, Future]] = []
     retry_queue: list[tuple[dict, float, str]] = []
+    parent_chunks: dict[int, dict] = {}
+    handled_parents: set[int] = set()
 
     def _drain_io_and_retries(run_retries: bool = False) -> None:
         nonlocal pending_io, retry_queue
         if pending_io:
-            for item, b_out, fut in pending_io:
+            for p_item, gen_s, b_tag, fut in pending_io:
                 try:
                     good, dur, rms, reason = fut.result()
                 except Exception as ioe:
                     good, dur, rms, reason = False, 0.0, 0.0, f"save/qc error: {ioe}"
-                gen_s = float(b_out.get("total_s", 0.0))
-                b_sz = int(b_out.get("batch_size", 1))
                 if good:
+                    handled_parents.add(int(p_item["seg_id"]))
                     _record_result(
-                        item,
+                        p_item,
                         ok=True,
                         dur=dur,
                         rms=rms,
                         gen_s_total=gen_s,
                         attempts_used=1,
                         err="",
-                        batch_tag=f"B={b_sz}",
+                        batch_tag=b_tag,
                     )
                 else:
                     print(
-                        f"[TTSWorker] ch={item['chapter_id']} seg={item['seg_id']} QC retry 1/3 (B={b_sz}): {reason}",
+                        f"[TTSWorker] ch={p_item['chapter_id']} seg={p_item['seg_id']} QC retry 1/3 ({b_tag}): {reason}",
                         flush=True,
                     )
-                    retry_queue.append((item, gen_s, reason))
+                    retry_queue.append((p_item, gen_s, reason))
             pending_io = []
 
         if run_retries and retry_queue:
             queued = retry_queue
             retry_queue = []
-            for item, gen_s, reason in queued:
-                _synth_single_with_retries(item, start_attempt=1, prior_gen_s=gen_s, prior_err=reason)
+            for p_item, gen_s, reason in queued:
+                sid = int(p_item["seg_id"])
+                if sid in handled_parents:
+                    continue
+                handled_parents.add(sid)
+                _synth_single_with_retries(p_item, start_attempt=1, prior_gen_s=gen_s, prior_err=reason)
 
     with ThreadPoolExecutor(max_workers=2) as io_pool:
         for b_idx, bucket in enumerate(buckets, start=1):
-            cur_ch_id = bucket[0]["chapter_id"]
-            cur_spk_wav = bucket[0]["spk_audio_prompt"]
+            # Filter out chunks whose parent already ran via fallback
+            bucket = [it for it in bucket if int(it["seg_id"]) not in handled_parents]
+            if not bucket:
+                continue
 
-            # Flush chapter I/O and retries at chapter boundary so instant assembly fires immediately!
-            if last_ch_id is not None and cur_ch_id != last_ch_id:
+            cur_ch = int(bucket[0]["chapter_id"])
+            cur_win = (max(0, cur_ch - 1)) // max(1, eff_window) if cur_ch > 0 else 0
+
+            # Flush window I/O and retries at window boundary so chapters complete & assemble promptly!
+            if last_win_id is not None and cur_win != last_win_id:
                 _drain_io_and_retries(run_retries=True)
-            last_ch_id = cur_ch_id
+            last_win_id = cur_win
 
-            if torch.cuda.is_available() and ((last_spk_wav and cur_spk_wav != last_spk_wav) or b_idx % 15 == 0):
+            if torch.cuda.is_available() and b_idx % 20 == 0:
                 torch.cuda.empty_cache()
-            last_spk_wav = cur_spk_wav
 
             can_fast_batch = (
                 accel_engine is not None
@@ -759,7 +817,13 @@ def main():
             if not can_fast_batch:
                 _drain_io_and_retries(run_retries=False)
                 for item in bucket:
-                    _synth_single_with_retries(item, start_attempt=0)
+                    p_meta = item["parent_meta"]
+                    sid = int(p_meta["seg_id"])
+                    if sid in handled_parents:
+                        continue
+                    handled_parents.add(sid)
+                    parent_chunks.pop(sid, None)
+                    _synth_single_with_retries(p_meta, start_attempt=0)
                 continue
 
             try:
@@ -771,13 +835,46 @@ def main():
                     repetition_penalty=args.repetition_penalty,
                     num_beams=args.num_beams,
                     lang="ZH",
+                    apply_fade=True,
                 )
                 # Drain previous bucket's I/O (already overlapped with this bucket's GPU pass!)
                 _drain_io_and_retries(run_retries=False)
-                # Submit current bucket's WAV save + QC to background thread pool
+
                 for item, b_out in zip(bucket, batch_outs):
-                    fut = io_pool.submit(_save_and_qc_async, b_out["wav"], int(b_out["sampling_rate"]), item)
-                    pending_io.append((item, b_out, fut))
+                    p_meta = item["parent_meta"]
+                    sid = int(p_meta["seg_id"])
+                    if sid in handled_parents:
+                        continue
+                    b_sz = int(b_out.get("batch_size", 1))
+                    x_suffix = "x" if b_out.get("cross_speaker") else ""
+                    b_tag = f"B={b_sz}{x_suffix}"
+                    gen_s = float(b_out.get("total_s", 0.0))
+                    sr = int(b_out["sampling_rate"])
+
+                    if int(item.get("chunk_total", 1)) <= 1:
+                        fut = io_pool.submit(_save_and_qc_async, b_out["wav"], sr, p_meta)
+                        pending_io.append((p_meta, gen_s, b_tag, fut))
+                    else:
+                        st = parent_chunks.setdefault(
+                            sid,
+                            {
+                                "parent": p_meta,
+                                "total": int(item["chunk_total"]),
+                                "wavs": {},
+                                "gen_s": 0.0,
+                                "sr": sr,
+                                "b_tag": b_tag,
+                            },
+                        )
+                        st["wavs"][int(item["chunk_idx"])] = b_out["wav"]
+                        st["gen_s"] += gen_s
+                        st["b_tag"] = f"flat{st['total']}:{b_tag}"
+                        if len(st["wavs"]) >= st["total"]:
+                            ordered = [st["wavs"][k] for k in range(st["total"])]
+                            stitched = accel_engine.stitch_chunk_wavs(ordered, sampling_rate=st["sr"])
+                            fut = io_pool.submit(_save_and_qc_async, stitched, st["sr"], p_meta)
+                            pending_io.append((p_meta, st["gen_s"], st["b_tag"], fut))
+                            del parent_chunks[sid]
             except Exception as be:
                 batch_fallbacks += 1
                 print(
@@ -788,9 +885,26 @@ def main():
                     torch.cuda.empty_cache()
                 _drain_io_and_retries(run_retries=False)
                 for item in bucket:
-                    _synth_single_with_retries(item, start_attempt=0)
+                    p_meta = item["parent_meta"]
+                    sid = int(p_meta["seg_id"])
+                    if sid in handled_parents:
+                        continue
+                    handled_parents.add(sid)
+                    parent_chunks.pop(sid, None)
+                    _synth_single_with_retries(p_meta, start_attempt=0)
 
-        # Final drain + retries for last chapter
+        # Safety net: any incomplete multi-chunk parent runs single fallback
+        if parent_chunks:
+            leftover = list(parent_chunks.values())
+            parent_chunks.clear()
+            for st in leftover:
+                p_meta = st["parent"]
+                sid = int(p_meta["seg_id"])
+                if sid not in handled_parents:
+                    handled_parents.add(sid)
+                    _synth_single_with_retries(p_meta, start_attempt=0)
+
+        # Final drain + retries for last window
         _drain_io_and_retries(run_retries=True)
 
     Path(args.out_json).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -804,7 +918,12 @@ def main():
                     "compile_enabled": effective_compile,
                     "compile_min_segments": args.compile_min_segments,
                     "batch_size": accel_cfg.batch_size if accel_engine is not None else 1,
+                    "cfm_chunk_size": accel_cfg.cfm_chunk_size if accel_engine is not None else 1,
+                    "chapter_window": eff_window if accel_engine is not None else 1,
                     "kv_cache_opt": accel_cfg.enable_kv_cache_opt if accel_engine is not None else False,
+                    "cuda_graph": bool(accel_engine is not None and accel_engine._graph_runner is not None),
+                    "chunk_flattening": accel_cfg.enable_chunk_flattening if accel_engine is not None else False,
+                    "cross_speaker_gpt": eff_cross_spk,
                     "s2mel_bf16": accel_cfg.enable_s2mel_bf16 if accel_engine is not None else False,
                     "tf32": accel_cfg.enable_tf32 if accel_engine is not None else False,
                     "batch_fallbacks": batch_fallbacks,

@@ -331,6 +331,7 @@ def main():
     needs_review_count = 0
     retry_count = 0
     qwen_emo_cache: dict[str, list[float]] = {}
+    last_spk_wav = ""
 
     for done_count, (_, task) in enumerate(todo_tasks, start=1):
         seg_id = task["seg_id"]
@@ -343,6 +344,9 @@ def main():
         else:
             infer_text = clean_text
         spk_wav = task["spk_audio_prompt"]
+        if torch.cuda.is_available() and ((last_spk_wav and spk_wav != last_spk_wav) or done_count % 25 == 0):
+            torch.cuda.empty_cache()
+        last_spk_wav = spk_wav
         emo_vec = task.get("emo_vector")
         seg_type = str(task.get("seg_type", "narrator"))
         emotion = str(task.get("emotion", "平静"))
@@ -445,6 +449,7 @@ def main():
                         "top_k": args.top_k,
                         "repetition_penalty": args.repetition_penalty,
                         "num_beams": args.num_beams,
+                        "max_text_tokens_per_segment": 100,
                     }
                     if emo_wav is not None:
                         try_alpha = round(eff_alpha * 0.7, 2) if attempt == 2 else round(eff_alpha, 2)

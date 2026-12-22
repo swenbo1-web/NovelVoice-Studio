@@ -189,7 +189,7 @@ if ($OverwriteConfig -or -not (Test-Path $cfgPath)) {
         indextts_runtime = [ordered]@{
             version = "2.5"
             use_accel = $false
-            use_torch_compile = $true
+            use_torch_compile = $false
             use_emo_bank = $false
             use_qwen_emo = $false
             torch_compile_min_segments = 80

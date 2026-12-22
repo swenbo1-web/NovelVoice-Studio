@@ -163,6 +163,27 @@ class JobCancelledError(Exception):
     """Raised when user requests graceful pause/stop."""
 
 
+def _terminate_process_tree(proc: subprocess.Popen | None) -> None:
+    """Cleanly terminate worker + child GPU processes (critical for Windows uv venv shims)."""
+    if proc is None or proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+
+
 def request_cancel_job(job_id: str | None = None) -> dict[str, Any]:
     """Signal graceful pause for the specified (or currently active) job."""
     with _STATE_LOCK:
@@ -173,11 +194,7 @@ def request_cancel_job(job_id: str | None = None) -> dict[str, Any]:
         if ev is not None:
             ev.set()
         proc = _ACTIVE_PROCS.get(target)
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
+    _terminate_process_tree(proc)
     update_job(target, message="正在安全暂停并释放显存…", append_log="收到暂停请求，正在收尾当前步骤…")
     return {"ok": True, "job_id": target, "message": "已发送暂停请求，当前句/章收尾后将安全释放显存。"}
 
@@ -241,8 +258,7 @@ def _run_worker(
                 continue
             log_fn(s)
             if _is_cancelled(job_id):
-                if proc.poll() is None:
-                    proc.terminate()
+                _terminate_process_tree(proc)
                 break
         proc.wait()
         if _is_cancelled(job_id):

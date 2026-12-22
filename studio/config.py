@@ -63,6 +63,12 @@ INDEXTTS_TOP_P = float(_ITTS_RT.get("top_p", 0.70))
 INDEXTTS_TOP_K = int(_ITTS_RT.get("top_k", 20))
 INDEXTTS_REPETITION_PENALTY = float(_ITTS_RT.get("repetition_penalty", 8.0))
 INDEXTTS_NUM_BEAMS = int(_ITTS_RT.get("num_beams", 3))
+INDEXTTS_BATCH_SIZE = max(1, min(6, int(_ITTS_RT.get("batch_size", 4))))
+INDEXTTS_MAX_BATCH_CHARS = int(_ITTS_RT.get("max_batch_chars", 95))
+INDEXTTS_MAX_LEN_RATIO = float(_ITTS_RT.get("max_len_ratio", 1.35))
+INDEXTTS_KV_CACHE_OPT = bool(_ITTS_RT.get("kv_cache_opt", True))
+INDEXTTS_S2MEL_BF16 = bool(_ITTS_RT.get("s2mel_bf16", True))
+INDEXTTS_TF32 = bool(_ITTS_RT.get("tf32", True))
 MONOLOGUE_REVERB_ENABLED = False
 CAMPPLUS_CKPT = str(Path(INDEXTTS2_MODEL_DIR) / "hf_cache" / "campplus_cn_common.bin")
 

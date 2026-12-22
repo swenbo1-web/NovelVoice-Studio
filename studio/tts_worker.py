@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +28,7 @@ _STUDIO_DIR = Path(__file__).resolve().parent
 _BASE_DIR = _STUDIO_DIR.parent
 if str(_STUDIO_DIR) not in sys.path:
     sys.path.insert(0, str(_STUDIO_DIR))
+from itts_accel import AccelConfig, LosslessIndexTTS25Engine, build_length_buckets
 from pronunciation import apply_pronunciation_guards, load_book_pronunciation
 
 ZH_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
@@ -179,6 +181,12 @@ def main():
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--repetition-penalty", type=float, default=8.0)
     parser.add_argument("--num-beams", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--max-batch-chars", type=int, default=95)
+    parser.add_argument("--max-len-ratio", type=float, default=1.35)
+    parser.add_argument("--no-kv-cache-opt", action="store_true")
+    parser.add_argument("--no-s2mel-bf16", action="store_true")
+    parser.add_argument("--no-tf32", action="store_true")
     parser.add_argument("--metrics-json", default="")
     parser.add_argument("--tasks-json", required=True)
     parser.add_argument("--out-json", required=True)
@@ -191,16 +199,27 @@ def main():
         Path(args.out_json).write_text("[]", encoding="utf-8")
         return
 
-    # Sort by (chapter_id, speaker, emotion_key, idx) for hot speaker + emotion caches!
+    # Sort by (chapter_id, speaker, text_len, idx) when emo_bank is off so length-bucketed
+    # batching packs tightly; keep emotion grouping if external emo_bank WAVs are used.
     indexed_tasks = list(enumerate(tasks))
-    indexed_tasks.sort(
-        key=lambda pair: (
-            int(pair[1].get("chapter_id", 0)),
-            pair[1]["spk_audio_prompt"],
-            str(pair[1].get("emotion", "平静")),
-            pair[0],
+    if args.emo_bank_dir:
+        indexed_tasks.sort(
+            key=lambda pair: (
+                int(pair[1].get("chapter_id", 0)),
+                pair[1]["spk_audio_prompt"],
+                str(pair[1].get("emotion", "平静")),
+                pair[0],
+            )
         )
-    )
+    else:
+        indexed_tasks.sort(
+            key=lambda pair: (
+                int(pair[1].get("chapter_id", 0)),
+                pair[1]["spk_audio_prompt"],
+                len(_sanitize_text_for_tts(str(pair[1].get("text", "")))),
+                pair[0],
+            )
+        )
 
     results = []
     todo_tasks = []
@@ -328,12 +347,35 @@ def main():
         )
     load_s = round(time.perf_counter() - t0, 2)
     print(f"[TTSWorker] Model loaded in {load_s:.2f}s", flush=True)
+
+    accel_engine: LosslessIndexTTS25Engine | None = None
+    accel_cfg = AccelConfig(
+        enable_kv_cache_opt=not args.no_kv_cache_opt,
+        enable_s2mel_bf16=not args.no_s2mel_bf16,
+        enable_tf32=not args.no_tf32,
+        batch_size=max(1, min(6, int(args.batch_size))),
+        max_batch_chars=max(20, int(args.max_batch_chars)),
+        max_len_ratio=max(1.0, float(args.max_len_ratio)),
+        max_text_tokens_per_segment=100,
+    )
+    if args.version == "2.5" and not args.use_accel:
+        accel_engine = LosslessIndexTTS25Engine(tts, accel_cfg)
+        accel_engine.install()
+        print(
+            f"[TTSWorker] Lossless accel active: batch={accel_cfg.batch_size}, "
+            f"kv_opt={accel_cfg.enable_kv_cache_opt}, s2mel_bf16={accel_cfg.enable_s2mel_bf16}, "
+            f"tf32={accel_cfg.enable_tf32}, max_chars={accel_cfg.max_batch_chars}",
+            flush=True,
+        )
+
     needs_review_count = 0
     retry_count = 0
+    batch_fallbacks = 0
     qwen_emo_cache: dict[str, list[float]] = {}
-    last_spk_wav = ""
 
-    for done_count, (_, task) in enumerate(todo_tasks, start=1):
+    # Prepare normalized items + pre-tokenize for IndexTTS-2.5 length bucketing
+    prepared_items: list[dict] = []
+    for _, task in todo_tasks:
         seg_id = task["seg_id"]
         ch_id = int(task.get("chapter_id", 0))
         raw_text = task["text"]
@@ -344,9 +386,6 @@ def main():
         else:
             infer_text = clean_text
         spk_wav = task["spk_audio_prompt"]
-        if torch.cuda.is_available() and ((last_spk_wav and spk_wav != last_spk_wav) or done_count % 25 == 0):
-            torch.cuda.empty_cache()
-        last_spk_wav = spk_wav
         emo_vec = task.get("emo_vector")
         seg_type = str(task.get("seg_type", "narrator"))
         emotion = str(task.get("emotion", "平静"))
@@ -357,11 +396,6 @@ def main():
         out_wav = task["out_wav"]
         Path(out_wav).parent.mkdir(parents=True, exist_ok=True)
 
-        # Decide acting control mode:
-        # Priority 1: Official IndexTTS-2.5 QwenEmotion scene-text mode (100% pure original character voice!)
-        # Priority 2: "平静" -> release calm lock (pure original character voice + natural GRPO prosody)
-        # Priority 3: Disentangled emo_bank WAV (only when --emo-bank-dir explicitly enabled)
-        # Priority 4: Normalized 8-dim emo_vector fallback
         emo_wav = None
         eff_vec = None
         eff_alpha = 1.0
@@ -428,14 +462,118 @@ def main():
                 )
                 mode_tag = f"vec:{emotion}({sum(eff_vec):.2f})" if eff_vec is not None else "natural"
 
+        batch_eligible = False
+        tok_tensor = None
+        tok_len = 0
+        if accel_engine is not None and emo_wav is None:
+            try:
+                tok_segs = accel_engine.tokenize_text(infer_text, lang="ZH")
+                if len(tok_segs) == 1:
+                    tok_tensor = tok_segs[0]
+                    tok_len = int(tok_tensor.shape[1])
+                    batch_eligible = len(clean_text) <= accel_cfg.max_batch_chars
+            except Exception as te:
+                print(f"[TTSWorker] Tokenize fallback B=1 seg={seg_id}: {te}", flush=True)
+
+        prepared_items.append(
+            {
+                "seg_id": seg_id,
+                "chapter_id": ch_id,
+                "clean_text": clean_text,
+                "text": infer_text,
+                "char_len": len(clean_text),
+                "spk_audio_prompt": spk_wav,
+                "emo_wav": emo_wav,
+                "emo_vector": eff_vec,
+                "emo_alpha": eff_alpha,
+                "duration_factor": dur_factor,
+                "mode_tag": mode_tag,
+                "out_wav": out_wav,
+                "input_hash": str(task.get("input_hash", "")),
+                "tokens": tok_tensor,
+                "tok_len": tok_len,
+                "batch_eligible": batch_eligible,
+            }
+        )
+
+    done_count = 0
+
+    def _record_result(
+        item: dict,
+        *,
+        ok: bool,
+        dur: float,
+        rms: float,
+        gen_s_total: float,
+        attempts_used: int,
+        err: str,
+        batch_tag: str = "",
+    ) -> None:
+        nonlocal done_count, needs_review_count
+        done_count += 1
+        ch_id = item["chapter_id"]
+        seg_id = item["seg_id"]
+        out_wav = item["out_wav"]
+        if ok:
+            rtf = gen_s_total / dur if dur > 0 else 0.0
+            b_str = f" [{batch_tag}]" if batch_tag else ""
+            print(
+                f"[TTSWorker] ({done_count}/{len(todo_tasks)}) ch={ch_id} seg={seg_id} [{item['mode_tag']}]{b_str} "
+                f"dur={dur:.2f}s gen={gen_s_total:.1f}s rtf={rtf:.2f} rms={rms:.3f} (try {attempts_used})",
+                flush=True,
+            )
+        else:
+            needs_review_count += 1
+            print(f"[TTSWorker] ch={ch_id} seg={seg_id} MARKED needs_review: {err}", flush=True)
+
+        res = {
+            "seg_id": seg_id,
+            "chapter_id": ch_id,
+            "out_wav": out_wav if os.path.isfile(out_wav) else None,
+            "duration_ms": int(round(dur * 1000)),
+            "ok": ok,
+            "skipped": False,
+            "status": "wav_ready" if ok else "needs_review",
+            "input_hash": item["input_hash"] if ok else "",
+            "attempts": attempts_used,
+            "gen_s": round(gen_s_total, 2),
+            "dur_s": round(dur, 3),
+            "rtf": round(gen_s_total / dur, 3) if dur > 0 else 0.0,
+            "rms": round(rms, 4),
+            "mode_tag": item["mode_tag"],
+            "error": "" if ok else err,
+        }
+        results.append(res)
+        seg_metrics.append(res)
+        _emit_seg_result(res)
+
+    def _synth_single_with_retries(
+        item: dict,
+        *,
+        start_attempt: int = 0,
+        prior_gen_s: float = 0.0,
+        prior_err: str = "",
+    ) -> None:
+        nonlocal retry_count
+        ch_id = item["chapter_id"]
+        seg_id = item["seg_id"]
+        out_wav = item["out_wav"]
+        clean_text = item["clean_text"]
+        infer_text = item["text"]
+        spk_wav = item["spk_audio_prompt"]
+        emo_wav = item["emo_wav"]
+        eff_vec = item["emo_vector"]
+        eff_alpha = item["emo_alpha"]
+        dur_factor = item["duration_factor"]
+
         ok = False
         dur = 0.0
         rms = 0.0
-        gen_s_total = 0.0
-        attempts_used = 0
-        err = ""
-        input_hash = str(task.get("input_hash", ""))
-        for attempt in range(3):
+        gen_s_total = prior_gen_s
+        attempts_used = start_attempt
+        err = prior_err
+
+        for attempt in range(start_attempt, 3):
             attempts_used = attempt + 1
             if attempt > 0:
                 retry_count += 1
@@ -503,12 +641,6 @@ def main():
                 gen_s_total += gen_s
                 good, dur, rms, reason = _check_wav(out_wav, clean_text)
                 if good:
-                    rtf = gen_s / dur if dur > 0 else 0.0
-                    print(
-                        f"[TTSWorker] ({done_count}/{len(todo_tasks)}) ch={ch_id} seg={seg_id} [{mode_tag}] "
-                        f"dur={dur:.2f}s gen={gen_s:.1f}s rtf={rtf:.2f} rms={rms:.3f} (try {attempt+1})",
-                        flush=True,
-                    )
                     ok = True
                     break
                 err = reason
@@ -516,32 +648,150 @@ def main():
             except Exception as e:
                 err = str(e)
                 print(f"[TTSWorker] ch={ch_id} seg={seg_id} error try {attempt+1}/3: {err}", flush=True)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-        # Strict QC: NEVER silently mark failed segments as ok=True just because dur >= 0.2s!
-        if not ok:
-            needs_review_count += 1
-            print(f"[TTSWorker] ch={ch_id} seg={seg_id} MARKED needs_review: {err}", flush=True)
+        _record_result(
+            item,
+            ok=ok,
+            dur=dur,
+            rms=rms,
+            gen_s_total=gen_s_total,
+            attempts_used=attempts_used,
+            err=err,
+            batch_tag="B=1",
+        )
 
-        res = {
-            "seg_id": seg_id,
-            "chapter_id": ch_id,
-            "out_wav": out_wav if os.path.isfile(out_wav) else None,
-            "duration_ms": int(round(dur * 1000)),
-            "ok": ok,
-            "skipped": False,
-            "status": "wav_ready" if ok else "needs_review",
-            "input_hash": input_hash if ok else "",
-            "attempts": attempts_used,
-            "gen_s": round(gen_s_total, 2),
-            "dur_s": round(dur, 3),
-            "rtf": round(gen_s_total / dur, 3) if dur > 0 else 0.0,
-            "rms": round(rms, 4),
-            "mode_tag": mode_tag,
-            "error": "" if ok else err,
-        }
-        results.append(res)
-        seg_metrics.append(res)
-        _emit_seg_result(res)
+    def _save_and_qc_async(wav_tensor: torch.Tensor, sr: int, item: dict) -> tuple[bool, float, float, str]:
+        assert accel_engine is not None
+        accel_engine.save_wav_tensor(wav_tensor, item["out_wav"], sr)
+        return _check_wav(item["out_wav"], item["clean_text"])
+
+    if accel_engine is not None and not args.emo_bank_dir:
+        # Re-sort by exact BPE tok_len (after pronunciation tags) for optimal length-bucket packing
+        prepared_items.sort(
+            key=lambda it: (
+                int(it["chapter_id"]),
+                str(it["spk_audio_prompt"]),
+                0 if it["batch_eligible"] else 1,
+                int(it["tok_len"]),
+            )
+        )
+
+    buckets = (
+        build_length_buckets(
+            prepared_items,
+            batch_size=accel_cfg.batch_size,
+            max_batch_chars=accel_cfg.max_batch_chars,
+            max_len_ratio=accel_cfg.max_len_ratio,
+        )
+        if accel_engine is not None
+        else [[it] for it in prepared_items]
+    )
+    if accel_engine is not None and buckets:
+        multi_cnt = sum(1 for b in buckets if len(b) > 1)
+        avg_b = sum(len(b) for b in buckets) / len(buckets)
+        print(
+            f"[TTSWorker] Bucket plan: {len(prepared_items)} segs -> {len(buckets)} batches "
+            f"(multi={multi_cnt}, avg_batch={avg_b:.2f})",
+            flush=True,
+        )
+
+    last_spk_wav = ""
+    last_ch_id: int | None = None
+    pending_io: list[tuple[dict, dict, Future]] = []
+    retry_queue: list[tuple[dict, float, str]] = []
+
+    def _drain_io_and_retries(run_retries: bool = False) -> None:
+        nonlocal pending_io, retry_queue
+        if pending_io:
+            for item, b_out, fut in pending_io:
+                try:
+                    good, dur, rms, reason = fut.result()
+                except Exception as ioe:
+                    good, dur, rms, reason = False, 0.0, 0.0, f"save/qc error: {ioe}"
+                gen_s = float(b_out.get("total_s", 0.0))
+                b_sz = int(b_out.get("batch_size", 1))
+                if good:
+                    _record_result(
+                        item,
+                        ok=True,
+                        dur=dur,
+                        rms=rms,
+                        gen_s_total=gen_s,
+                        attempts_used=1,
+                        err="",
+                        batch_tag=f"B={b_sz}",
+                    )
+                else:
+                    print(
+                        f"[TTSWorker] ch={item['chapter_id']} seg={item['seg_id']} QC retry 1/3 (B={b_sz}): {reason}",
+                        flush=True,
+                    )
+                    retry_queue.append((item, gen_s, reason))
+            pending_io = []
+
+        if run_retries and retry_queue:
+            queued = retry_queue
+            retry_queue = []
+            for item, gen_s, reason in queued:
+                _synth_single_with_retries(item, start_attempt=1, prior_gen_s=gen_s, prior_err=reason)
+
+    with ThreadPoolExecutor(max_workers=2) as io_pool:
+        for b_idx, bucket in enumerate(buckets, start=1):
+            cur_ch_id = bucket[0]["chapter_id"]
+            cur_spk_wav = bucket[0]["spk_audio_prompt"]
+
+            # Flush chapter I/O and retries at chapter boundary so instant assembly fires immediately!
+            if last_ch_id is not None and cur_ch_id != last_ch_id:
+                _drain_io_and_retries(run_retries=True)
+            last_ch_id = cur_ch_id
+
+            if torch.cuda.is_available() and ((last_spk_wav and cur_spk_wav != last_spk_wav) or b_idx % 15 == 0):
+                torch.cuda.empty_cache()
+            last_spk_wav = cur_spk_wav
+
+            can_fast_batch = (
+                accel_engine is not None
+                and all(it["emo_wav"] is None and it["tokens"] is not None for it in bucket)
+                and (len(bucket) > 1 or bucket[0]["batch_eligible"])
+            )
+            if not can_fast_batch:
+                _drain_io_and_retries(run_retries=False)
+                for item in bucket:
+                    _synth_single_with_retries(item, start_attempt=0)
+                continue
+
+            try:
+                batch_outs = accel_engine.infer_batch(
+                    bucket,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
+                    repetition_penalty=args.repetition_penalty,
+                    num_beams=args.num_beams,
+                    lang="ZH",
+                )
+                # Drain previous bucket's I/O (already overlapped with this bucket's GPU pass!)
+                _drain_io_and_retries(run_retries=False)
+                # Submit current bucket's WAV save + QC to background thread pool
+                for item, b_out in zip(bucket, batch_outs):
+                    fut = io_pool.submit(_save_and_qc_async, b_out["wav"], int(b_out["sampling_rate"]), item)
+                    pending_io.append((item, b_out, fut))
+            except Exception as be:
+                batch_fallbacks += 1
+                print(
+                    f"[TTSWorker] Batch(size={len(bucket)}) fallback -> B=1 ({type(be).__name__}: {be})",
+                    flush=True,
+                )
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                _drain_io_and_retries(run_retries=False)
+                for item in bucket:
+                    _synth_single_with_retries(item, start_attempt=0)
+
+        # Final drain + retries for last chapter
+        _drain_io_and_retries(run_retries=True)
 
     Path(args.out_json).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     peak_gb = round(torch.cuda.max_memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0.0
@@ -553,6 +803,11 @@ def main():
                     "load_s": load_s,
                     "compile_enabled": effective_compile,
                     "compile_min_segments": args.compile_min_segments,
+                    "batch_size": accel_cfg.batch_size if accel_engine is not None else 1,
+                    "kv_cache_opt": accel_cfg.enable_kv_cache_opt if accel_engine is not None else False,
+                    "s2mel_bf16": accel_cfg.enable_s2mel_bf16 if accel_engine is not None else False,
+                    "tf32": accel_cfg.enable_tf32 if accel_engine is not None else False,
+                    "batch_fallbacks": batch_fallbacks,
                     "cache_hits": cache_hits,
                     "synthesized": len(todo_tasks),
                     "retries": retry_count,
@@ -566,7 +821,8 @@ def main():
             encoding="utf-8",
         )
     print(
-        f"[TTSWorker] Done. Peak VRAM: {peak_gb:.2f} GB, retries={retry_count}, needs_review={needs_review_count}",
+        f"[TTSWorker] Done. Peak VRAM: {peak_gb:.2f} GB, retries={retry_count}, "
+        f"batch_fallbacks={batch_fallbacks}, needs_review={needs_review_count}",
         flush=True,
     )
 

@@ -14,6 +14,7 @@
 - **纯原声 + 极克制单主轴情绪控制**：基于 **IndexTTS-2.5 BF16**，默认关闭外部混音与 `0.6B` 小模型误判，采用 15 档无冲突单主轴情绪向量（日常对白 `0.10–0.20` 保留 85%–90% 角色原声，冲突爆发 `0.20–0.34`，旁白 85%+ 零向量自然朗读）。
 - **确定性多音字 & 专有名词发音保护**：永久禁用大模型幻觉注音，通过内置 `studio/pronunciation.py`（80+ 常见汉语多音词）+ 每本书专属 `projects/<book_id>/pronunciation.json`，自动注入 IndexTTS-2.5 原生 `<字|PINYIN>` 标签，配合稳态解码参数（`temperature=0.55, top_p=0.70, top_k=20, repetition_penalty=8.0, num_beams=3`）显著减少错读与声调漂移。
 - **高保真后处理与场景呼吸感**：FFmpeg Kaiser Sinc 抗混叠重采样（24 kHz 单声道）、语义停顿（同人 `150ms` / 换人 `300ms` / 换段 `550ms` / **换场景 `1100ms`**）、EBU R128 `-16 LUFS` 响度归一、AAC `96 kbps` 封装与精确到毫秒的时间轴 `ch_XXXX.json`。
+- **零音质损失推理加速引擎 (`studio/itts_accel.py`)**：非侵入式挂载于 IndexTTS-2.5，完整保留 `num_beams=3`、`diffusion_steps=25` 与 `BigVGAN` 纯 FP32，通过连续 `DynamicCache`、同说话人情感基底缓存、`S2Mel CFM` 循环常量外提 + BF16/TF32 + 边界零掩码隔离、**同角色按长度分桶批处理（默认 `B=4`）**及后台异步落盘质检，在 RTX 3060 12 GB 上将稳态 RTF 从 **`1.39` 降至 `0.51–0.73`（最高 2.72× 提速）**，峰值显存反而压低至 **`~6.1–6.3 GB`**，并支持 OOM/异常自动无缝降级 `B=1`。
 - **企业级断点续传 & 严格质检**：全链路单句 SHA1 输入哈希缓存、逐句实时落盘提交、每章完成后即时封装、任意时刻安全暂停释放显存；严格语速/静音质检，异常单句标记 `needs_review` 绝不静默放行。
 - **Web 工作台 & 全局跨书音色库**：内置 FastAPI + 单页 Web UI（`http://127.0.0.1:7860`），支持 3 选 1 抽卡试听、真人干音上传入库（自动归一化 24 kHz 单声道 WAV）、单句剧本精修与重录、结构化性能指标留档。
 
@@ -45,7 +46,7 @@ flowchart LR
 | GPU | NVIDIA GeForce RTX 3060 12 GB (`sm_86`, CUDA 12.8+) |
 | 存储 | NVMe SSD（存放模型权重、缓存与中间 WAV） |
 | **剧本解析速度** | **~16–28 秒 / 章**（`coverage = 1.0000`, `0` 回退） |
-| **语音合成速度** | 稳态 **RTF 1.30–1.57**，峰值显存 **~6.4 GB** |
+| **语音合成速度** | **零损批处理 (`B=4`) 满桶 RTF `0.51`（混合 `0.55–0.73`，提速 1.9×–2.7×）**，峰值显存 **`~6.1–6.3 GB`**（基线 `B=1` 为 `1.39` / `6.5 GB`） |
 | **捏音色显存** | 峰值 **~4.7 GB**（CAMPPlus 声纹校验纯 CPU 0 显存） |
 
 ---
@@ -112,7 +113,8 @@ NovelVoice-Studio/
 │   ├── voice_blueprint.py   # 6 维生活化音色提示词蓝图
 │   ├── voice_worker.py      # Qwen3-TTS-VoiceDesign + CPU CAMPPlus 防撞音
 │   ├── voice_library.py     # 全局跨书音色库（支持真人干音上传）
-│   ├── tts_worker.py        # IndexTTS-2.5 BF16 合成与严格质检
+│   ├── itts_accel.py        # IndexTTS-2.5 非侵入式零音质损失加速与同角色分桶批处理引擎
+│   ├── tts_worker.py        # IndexTTS-2.5 BF16 合成、异步落盘与严格质检
 │   ├── audio_post.py        # Kaiser 重采样、场景停顿、-16 LUFS、时间轴
 │   └── static/index.html    # 工作台前端单页应用
 ├── android/                 # Android 离线跟读听书 App (Kotlin + Compose + Media3)

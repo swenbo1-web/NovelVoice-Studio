@@ -28,12 +28,18 @@ from .config import (
     GPU_LOCK,
     INDEXTTS25_MODEL_DIR,
     INDEXTTS2_MODEL_DIR,
+    INDEXTTS_BATCH_SIZE,
+    INDEXTTS_KV_CACHE_OPT,
+    INDEXTTS_MAX_BATCH_CHARS,
+    INDEXTTS_MAX_LEN_RATIO,
     INDEXTTS_NUM_BEAMS,
     INDEXTTS_PYTHON,
     INDEXTTS_QWEN_EMO_DIALOGUE_SCALE,
     INDEXTTS_QWEN_EMO_NARRATOR_SCALE,
     INDEXTTS_REPETITION_PENALTY,
+    INDEXTTS_S2MEL_BF16,
     INDEXTTS_TEMPERATURE,
+    INDEXTTS_TF32,
     INDEXTTS_TOP_K,
     INDEXTTS_TOP_P,
     INDEXTTS_TORCH_COMPILE_MIN_SEGMENTS,
@@ -534,11 +540,23 @@ def _synth_segments_streaming(
             str(INDEXTTS_REPETITION_PENALTY),
             "--num-beams",
             str(INDEXTTS_NUM_BEAMS),
+            "--batch-size",
+            str(INDEXTTS_BATCH_SIZE),
+            "--max-batch-chars",
+            str(INDEXTTS_MAX_BATCH_CHARS),
+            "--max-len-ratio",
+            str(INDEXTTS_MAX_LEN_RATIO),
             "--tasks-json",
             "",
             "--out-json",
             "",
         ]
+        if not INDEXTTS_KV_CACHE_OPT:
+            cmd.append("--no-kv-cache-opt")
+        if not INDEXTTS_S2MEL_BF16:
+            cmd.append("--no-s2mel-bf16")
+        if not INDEXTTS_TF32:
+            cmd.append("--no-tf32")
         if pron_json.is_file():
             cmd.extend(["--book-pron-json", str(pron_json)])
         if INDEXTTS_VERSION == "2.5" and INDEXTTS_USE_ACCEL:
@@ -555,7 +573,8 @@ def _synth_segments_streaming(
             cmd.extend(["--emo-bank-dir", str(EMO_BANK_DIR)])
         log_fn(
             f"Stage 3: Synthesizing {len(tasks)} segment(s) with IndexTTS-{INDEXTTS_VERSION} "
-            f"(cached={skipped_by_hash}, compile_min={INDEXTTS_TORCH_COMPILE_MIN_SEGMENTS}, "
+            f"(cached={skipped_by_hash}, batch={INDEXTTS_BATCH_SIZE}, kv_opt={INDEXTTS_KV_CACHE_OPT}, "
+            f"s2mel_bf16={INDEXTTS_S2MEL_BF16}, tf32={INDEXTTS_TF32}, "
             f"qwen_emo={use_qwen_emo}, emo_bank={emo_bank_has_wavs})..."
         )
         with tempfile.TemporaryDirectory() as td:

@@ -508,10 +508,20 @@ def _synth_segments_streaming(
             pending_by_ch.setdefault(cid, set()).add(s["id"])
 
     total_tasks = len(tasks)
-    done_counter = {"n": 0, "failed": 0}
+    task_chars: dict[int, int] = {
+        int(t["seg_id"]): max(1, len(str(t.get("text") or "").strip()))
+        for t in tasks
+    }
+    total_chars = max(1, sum(task_chars.values()))
+    done_counter = {
+        "n": 0,
+        "failed": 0,
+        "done_chars": 0,
+        "synth_chars": 0,
+        "cum_gen_s": 0.0,
+    }
     completed_seg_ids: set[int] = set()
-    recent_gen: deque[float] = deque(maxlen=15)
-    recent_rtf: deque[float] = deque(maxlen=15)
+    recent_rtf: deque[float] = deque(maxlen=30)
 
     asm_lock = threading.Lock()
     asm_futures: list[tuple[int, Future]] = []
@@ -538,12 +548,17 @@ def _synth_segments_streaming(
             first_seg_sec = round(time.perf_counter() - t_stage3, 2)
         sid = int(r["seg_id"])
         cid = int(r.get("chapter_id", 0))
+        is_new = sid not in completed_seg_ids
         completed_seg_ids.add(sid)
-        done_counter["n"] += 1
         gen_s = float(r.get("gen_s", 0.0) or 0.0)
         rtf_v = float(r.get("rtf", 0.0) or 0.0)
-        if not r.get("skipped") and gen_s > 0.0:
-            recent_gen.append(gen_s)
+        if is_new:
+            seg_c = task_chars.get(sid, 1)
+            done_counter["n"] += 1
+            done_counter["done_chars"] += seg_c
+            if not r.get("skipped") and gen_s > 0.0:
+                done_counter["synth_chars"] += seg_c
+                done_counter["cum_gen_s"] += gen_s
         if not r.get("skipped") and rtf_v > 0.0:
             recent_rtf.append(rtf_v)
         with tx() as conn:
@@ -560,13 +575,19 @@ def _synth_segments_streaming(
                     (r.get("out_wav"), int(r.get("duration_ms", 0)), str(r.get("error", "")), sid),
                 )
         if job_id and total_tasks > 0:
-            frac = done_counter["n"] / total_tasks
+            frac = min(1.0, done_counter["done_chars"] / total_chars)
             extra = ""
             if recent_rtf:
                 avg_rtf = sum(recent_rtf) / len(recent_rtf)
                 extra += f" · RTF {avg_rtf:.2f}x"
-            if recent_gen and total_tasks > done_counter["n"]:
-                rem_min = max(1, int(round((total_tasks - done_counter["n"]) * (sum(recent_gen) / len(recent_gen)) / 60.0)))
+            rem_chars = max(0, total_chars - done_counter["done_chars"])
+            if rem_chars > 0 and done_counter["synth_chars"] > 0 and done_counter["cum_gen_s"] > 0.0:
+                # Smooth prior (~0.05s/char) only during the first ~4000 chars (~2 min), then pure cumulative rate
+                if done_counter["synth_chars"] < 4000:
+                    sec_per_char = (done_counter["cum_gen_s"] + 40.0) / (done_counter["synth_chars"] + 800.0)
+                else:
+                    sec_per_char = done_counter["cum_gen_s"] / done_counter["synth_chars"]
+                rem_min = max(1, int(round((rem_chars * sec_per_char) / 60.0)))
                 extra += f" · 约剩 {rem_min} 分"
             ch_lbl = f"第{cid}章 " if cid > 0 else ""
             update_job(

@@ -264,3 +264,87 @@ def list_jobs(book_id: str | None = None, limit: int = 20) -> list[dict[str, Any
             (limit,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def audit_book_characters(book_id: str) -> dict[str, Any]:
+    """Audit character/alias/gender/age integrity for a book without mutating DB."""
+    from .novel_parser import (
+        GENERIC_BLOCKED_ALIASES,
+        JUNK_ALIASES,
+        _is_voice_desc_fragment,
+    )
+    from .voice_blueprint import infer_strict_name_gender
+
+    chars = get_characters(book_id)
+    canon_by_name = {c["name"]: c["id"] for c in chars}
+    alias_owners: dict[str, list[tuple[int, str]]] = {}
+
+    canonical_hijacks: list[tuple[int, str, str, int, str]] = []
+    junk_or_generic_aliases: list[tuple[int, str, str, str]] = []
+    gender_contradictions: list[tuple[int, str, str, str]] = []
+    age_contradictions: list[tuple[int, str, str, str]] = []
+
+    for c in chars:
+        cid = int(c["id"])
+        cname = str(c["name"] or "")
+        gender = str(c.get("gender") or "unknown")
+        age_group = str(c.get("age_group") or "adult")
+        vdesc = str(c.get("voice_desc") or "")
+        aliases = list(c.get("aliases") or [])
+
+        for a in aliases:
+            a_str = str(a or "")
+            alias_owners.setdefault(a_str, []).append((cid, cname))
+            if a_str in canon_by_name and canon_by_name[a_str] != cid:
+                canonical_hijacks.append((cid, cname, a_str, int(canon_by_name[a_str]), a_str))
+            if a_str == cname:
+                junk_or_generic_aliases.append((cid, cname, a_str, "self_alias"))
+            elif len(a_str) <= 1:
+                junk_or_generic_aliases.append((cid, cname, a_str, "too_short"))
+            elif a_str.lower() in JUNK_ALIASES or a_str in JUNK_ALIASES:
+                junk_or_generic_aliases.append((cid, cname, a_str, "junk"))
+            elif a_str in GENERIC_BLOCKED_ALIASES:
+                junk_or_generic_aliases.append((cid, cname, a_str, "generic_blocked"))
+            elif a_str.startswith("别名"):
+                junk_or_generic_aliases.append((cid, cname, a_str, "alias_prefix"))
+            elif _is_voice_desc_fragment(a_str):
+                junk_or_generic_aliases.append((cid, cname, a_str, "voice_desc_fragment"))
+
+        if gender == "unknown":
+            gender_contradictions.append((cid, cname, gender, "known_male_or_female"))
+        else:
+            strict_g = infer_strict_name_gender(cname)
+            if strict_g in ("male", "female") and strict_g != gender:
+                gender_contradictions.append((cid, cname, gender, strict_g))
+            elif gender == "male" and any(k in vdesc for k in ("女声", "女性", "少女")):
+                gender_contradictions.append((cid, cname, gender, "desc_says_female"))
+            elif gender == "female" and any(k in vdesc for k in ("男声", "男性", "大叔")):
+                gender_contradictions.append((cid, cname, gender, "desc_says_male"))
+
+        if any(k in cname for k in ("老头", "老爷子", "老太太", "奶奶", "爷爷")) and any(
+            k in vdesc for k in ("少年", "青年", "25岁", "24岁", "23岁", "年轻")
+        ):
+            age_contradictions.append((cid, cname, age_group, vdesc[:40]))
+        elif any(k in vdesc for k in ("中长辈", "慈祥", "老年")) and not any(
+            k in cname for k in ("妈", "母", "姨", "婆", "奶", "叔", "爸", "父", "老", "长辈")
+        ):
+            age_contradictions.append((cid, cname, age_group, vdesc[:40]))
+
+    shared_aliases = {a: owners for a, owners in alias_owners.items() if len(owners) > 1}
+    total_issues = (
+        len(canonical_hijacks)
+        + len(shared_aliases)
+        + len(junk_or_generic_aliases)
+        + len(gender_contradictions)
+        + len(age_contradictions)
+    )
+    return {
+        "book_id": book_id,
+        "total_chars": len(chars),
+        "canonical_hijacks": canonical_hijacks,
+        "shared_aliases": shared_aliases,
+        "junk_or_generic_aliases": junk_or_generic_aliases,
+        "gender_contradictions": gender_contradictions,
+        "age_contradictions": age_contradictions,
+        "total_issues": total_issues,
+    }

@@ -18,12 +18,74 @@ FEMALE_HINTS = (
 MALE_HINTS = (
     "男", "哥", "弟", "爸", "父", "爷", "叔", "伯", "舅", "公", "老爷", "老头", "壮汉", "汉子",
     "少年", "小伙", "大叔", "大哥", "师傅", "先生", "老公", "丈夫",
+    "警察", "警员", "警官", "保安", "队长", "门卫", "交警", "局长",
+    "老汉", "大爷", "大伯", "小弟", "胖哥", "服务生",
 )
-ELDER_HINTS = ("老年", "老人", "奶奶", "爷爷", "外婆", "外公", "老太太", "老头", "六十", "七十", "55", "60", "65")
-MIDDLE_HINTS = ("中年", "父", "母", "妈", "爸", "姨", "大姐", "叔", "伯", "四十", "五十", "40", "45", "50", "38", "36")
-YOUNG_HINTS = ("少年", "少女", "萝莉", "学生", "小伙", "二十", "廿", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28")
+STRICT_FEMALE_NAME_MARKERS = (
+    "舅妈", "伯母", "叔母", "师母", "大妈", "姑妈", "姨妈", "表姐", "表妹",
+    "小秘书女", "店长女", "女童", "老太太", "奶奶", "外婆", "母亲",
+    "母", "妈", "女", "姐", "妹", "姨", "姑", "婆", "娘", "妻",
+    "太太", "夫人", "小姐", "女士", "嫂", "丫头", "姑娘", "闺蜜",
+    "媳妇", "护士", "空姐", "少女", "萝莉", "学妹",
+)
+STRICT_MALE_NAME_MARKERS = (
+    "男", "父", "爸", "哥", "弟", "爷", "叔", "伯", "舅",
+    "老公", "丈夫", "老头", "壮汉", "汉子", "小伙", "大叔", "大哥",
+    "先生", "少年", "大爷", "老汉", "小弟", "公子", "少爷", "欧巴",
+)
+ELDER_HINTS = ("老年", "老人", "奶奶", "爷爷", "外婆", "外公", "老太太", "老头", "老爷子", "花甲", "六十", "七十", "55", "60", "65")
+MIDDLE_HINTS = ("中年", "母亲", "父亲", "父", "母", "妈", "爸", "姨", "大姐", "叔", "伯", "舅妈", "局长", "大叔", "阿姨", "四十", "五十", "40", "45", "50", "38", "36")
+YOUNG_HINTS = ("少年", "少女", "萝莉", "女童", "童声", "小姑娘", "丫头", "学妹", "学生", "小伙", "青年", "年轻", "千金", "二十", "廿", "小涂坤", "小北北", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28")
 REGISTER_HINTS = ("音区", "高音", "中高音", "中低音", "低音区", "低沉", "清亮", "清脆", "脆甜", "沙哑", "烟嗓", "洪亮")
 PACE_HINTS = ("语速", "节奏", "利落", "轻快", "缓慢", "舒缓", "从容", "急促", "沉稳")
+
+
+def infer_strict_name_gender(name: str) -> str:
+    """Inspect ONLY the character's own name for unmistakable gender markers."""
+    n = (name or "").strip()
+    if not n:
+        return "unknown"
+    if any(k in n for k in STRICT_FEMALE_NAME_MARKERS):
+        return "female"
+    if any(k in n for k in STRICT_MALE_NAME_MARKERS):
+        return "male"
+    return "unknown"
+
+
+def infer_age_group(name: str, raw_desc: str = "", age_group: str = "") -> str:
+    """Infer 'elder', 'middle', 'young', or 'adult' from description, name, and fallback age_group."""
+    desc = raw_desc or ""
+    n = name or ""
+    m_num = re.search(r"(\d{1,2})\s*岁", desc)
+    if m_num:
+        age = int(m_num.group(1))
+        if age >= 55:
+            return "elder"
+        if 38 <= age <= 54:
+            return "middle"
+        if age <= 27:
+            return "young"
+        return "adult"
+    if re.search(r"(六|七|八)十", desc):
+        return "elder"
+    if re.search(r"(四|五)十", desc):
+        return "middle"
+    if re.search(r"(二十|十几|四五岁)", desc):
+        return "young"
+    if re.search(r"三十", desc):
+        return "adult"
+
+    combo = f"{n} {desc}"
+    if any(k in combo for k in ("老头", "老爷子", "老太太", "奶奶", "爷爷", "外婆", "外公", "老年", "老人", "花甲", "七十", "六十")):
+        return "elder"
+    if any(k in combo for k in ("中年", "母亲", "父亲", "妈", "爸", "姨", "大姐", "叔", "伯", "舅妈", "局长", "大叔", "阿姨", "五十", "四十")):
+        return "middle"
+    if any(k in combo for k in ("少女", "少年", "萝莉", "女童", "童声", "小姑娘", "丫头", "学妹", "学生", "小伙", "青年", "年轻", "千金", "二十", "小涂坤", "小北北")):
+        return "young"
+    ag = (age_group or "").strip().lower()
+    if ag in ("elder", "middle", "young", "adult"):
+        return ag
+    return "adult"
 
 
 def infer_gender_hint(name: str, raw_desc: str = "") -> str:

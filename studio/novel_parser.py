@@ -21,7 +21,13 @@ from typing import Any, Callable
 
 from .db import get_chapter, get_characters, get_segments, tx
 from .llm_manager import StrataManager
-from .voice_blueprint import build_voicedesign_prompt, infer_gender_hint, is_female_voice
+from .voice_blueprint import (
+    build_voicedesign_prompt,
+    infer_age_group,
+    infer_gender_hint,
+    infer_strict_name_gender,
+    is_female_voice,
+)
 
 PUNCT_STRIP_RE = re.compile(r"[\s，。！？；：、“”‘’「」『』（）()【】《》…—\-·.,!?;:'\"`~]+")
 QUOTE_SPLIT_RE = re.compile(r"(“[^”]+”|「[^」]+」)")
@@ -109,30 +115,30 @@ TYPE_CODE_MAP = {
     "monologue": "monologue",
 }
 
-MALE_TIMBRE_POOL: list[tuple[str, str]] = [
-    ("烟嗓低沉", "微带颗粒感的烟嗓低沉男声，语调稳中带松弛，尾音微沉"),
-    ("清亮少年", "音区偏亮的清亮少年感男声，语速轻快活泼，语气鲜活"),
-    ("磁性微带鼻音", "磁性温厚且微带鼻音共鸣的成熟男声，吐字舒展有厚度"),
-    ("粗犷豪爽洪亮", "嗓门洪亮、粗犷豪爽的大哥型男声，中气十足节奏干脆"),
-    ("冷冽偏细利落", "音色冷冽偏细的理性青年男声，语速偏快咬字利落"),
-    ("温润书卷微缓", "温润雅致、带书卷气的儒雅男声，语速微缓起伏柔和"),
-    ("轻快痞气微扬", "带一丝玩味痞气的轻快都市男声，尾音微扬弹性明显"),
-    ("沙哑老练沉稳", "略带沙哑沧桑的老练男声，胸腔共鸣偏低、沉稳有威慑"),
-    ("急促干练中音", "干脆利落的职场中音男声，语速偏急促、咬字清晰有力"),
-    ("阳光爽朗脆亮", "阳光爽朗、音色脆亮的青年男声，笑意自然情绪外放"),
+MALE_TIMBRE_POOL: list[tuple[str, str, frozenset[str]]] = [
+    ("烟嗓低沉", "微带颗粒感的烟嗓低沉男声，语调稳中带松弛，尾音微沉", frozenset({"adult", "middle", "elder"})),
+    ("清亮少年", "音区偏亮的清亮少年感男声，语速轻快活泼，语气鲜活", frozenset({"young"})),
+    ("磁性微带鼻音", "磁性温厚且微带鼻音共鸣的成熟男声，吐字舒展有厚度", frozenset({"adult", "middle"})),
+    ("粗犷豪爽洪亮", "嗓门洪亮、粗犷豪爽的大哥型男声，中气十足节奏干脆", frozenset({"adult", "middle", "elder"})),
+    ("冷冽偏细利落", "音色冷冽偏细的理性青年男声，语速偏快咬字利落", frozenset({"young", "adult"})),
+    ("温润书卷微缓", "温润雅致、带书卷气的儒雅男声，语速微缓起伏柔和", frozenset({"adult", "middle", "elder"})),
+    ("轻快痞气微扬", "带一丝玩味痞气的轻快都市男声，尾音微扬弹性明显", frozenset({"young", "adult"})),
+    ("沙哑老练沉稳", "略带沙哑沧桑的老练男声，胸腔共鸣偏低、沉稳有威慑", frozenset({"middle", "elder"})),
+    ("急促干练中音", "干脆利落的职场中音男声，语速偏急促、咬字清晰有力", frozenset({"adult", "middle"})),
+    ("阳光爽朗脆亮", "阳光爽朗、音色脆亮的青年男声，笑意自然情绪外放", frozenset({"young", "adult"})),
 ]
 
-FEMALE_TIMBRE_POOL: list[tuple[str, str]] = [
-    ("清甜娇俏灵动", "清甜自然、娇俏灵动的年轻千金女声，尾音微扬起伏鲜活"),
-    ("清脆明艳御姐", "清脆明艳、有穿透力的都市御姐女声，气场明快不平淡"),
-    ("软糯温柔微带气声", "软糯温柔、微带轻柔气声的治愈系女声，语调细腻舒缓"),
-    ("低沉知性大气", "偏中低音区的知性大气女声，吐字从容沉稳有高级感"),
-    ("爽朗高亢利落", "嗓门偏亮、爽朗高亢的利落女声，节奏明快很有生活气"),
-    ("微嗲妩媚轻快", "微带娇嗲、妩媚轻快的都市女声，语调波浪感强"),
-    ("冷艳清冽微扬", "音色冷艳清冽、略带锋芒的年轻女声，吐字干净微扬"),
-    ("元气少女脆甜", "脆甜元气、充满活力的少女感女声，语速轻快情绪明朗"),
-    ("沉稳干练中音", "沉稳干练的职场中音女声，咬字利落语气果断不拖沓"),
-    ("温和亲切慈祥", "温和亲切、带包容感的中长辈女声，语速平缓声音暖润"),
+FEMALE_TIMBRE_POOL: list[tuple[str, str, frozenset[str]]] = [
+    ("清甜娇俏灵动", "清甜自然、娇俏灵动的年轻千金女声，尾音微扬起伏鲜活", frozenset({"young"})),
+    ("清脆明艳御姐", "清脆明艳、有穿透力的都市御姐女声，气场明快不平淡", frozenset({"young", "adult"})),
+    ("软糯温柔微带气声", "软糯温柔、微带轻柔气声的治愈系女声，语调细腻舒缓", frozenset({"young", "adult"})),
+    ("低沉知性大气", "偏中低音区的知性大气女声，吐字从容沉稳有高级感", frozenset({"adult", "middle", "elder"})),
+    ("爽朗高亢利落", "嗓门偏亮、爽朗高亢的利落女声，节奏明快很有生活气", frozenset({"adult", "middle", "elder"})),
+    ("微嗲妩媚轻快", "微带娇嗲、妩媚轻快的都市女声，语调波浪感强", frozenset({"young", "adult"})),
+    ("冷艳清冽微扬", "音色冷艳清冽、略带锋芒的年轻女声，吐字干净微扬", frozenset({"young", "adult"})),
+    ("元气少女脆甜", "脆甜元气、充满活力的少女感女声，语速轻快情绪明朗", frozenset({"young"})),
+    ("沉稳干练中音", "沉稳干练的职场中音女声，咬字利落语气果断不拖沓", frozenset({"adult", "middle"})),
+    ("温和亲切慈祥", "温和亲切、带包容感的中长辈女声，语速平缓声音暖润", frozenset({"middle", "elder"})),
 ]
 
 
@@ -148,6 +154,8 @@ def _deduplicate_voice_desc(
     gender: str,
     existing_same_gender: list[str],
     threshold: float = 0.42,
+    age_group: str = "adult",
+    name: str = "",
 ) -> tuple[str, bool]:
     """Deterministic zero-VRAM guard ensuring no two same-gender characters share near-identical voice_desc."""
     desc = (voice_desc or "").strip()
@@ -170,11 +178,13 @@ def _deduplicate_voice_desc(
     if max_sim < threshold:
         return desc, False
 
-    eff_female = (gender == "female") or (gender == "unknown" and is_female_voice("", gender, desc))
-    pool = FEMALE_TIMBRE_POOL if eff_female else MALE_TIMBRE_POOL
-    chosen_key, chosen_text = pool[0]
+    eff_female = (gender == "female") or (gender == "unknown" and is_female_voice(name, gender, desc))
+    eff_age = infer_age_group(name, desc, age_group)
+    base_pool = FEMALE_TIMBRE_POOL if eff_female else MALE_TIMBRE_POOL
+    pool = [entry for entry in base_pool if eff_age in entry[2]] or base_pool
+    chosen_key, chosen_text, _ = pool[0]
     min_hits = 999999
-    for key, text in pool:
+    for key, text, _ in pool:
         hits = sum(1 for ex in existing_same_gender if key in ex)
         if hits == 0:
             chosen_key, chosen_text = key, text
@@ -246,6 +256,9 @@ S|20|d|苏清|急|0.21
    - 只有真正无引号的内心自问/心理念头才标 `m` 并填主角名；第三人称客观心理描写（如“林默自认为很从容…”、“这个女人并不像外表那么温和”）标 `n`（旁白）！
    - 80% 以上的旁白（n）必须标 平|0.0|！仅在极少数明确转折/氛围句给 0.08~0.14 的微弱情绪；叙述里强调的短引号词（如“债主”、“天价”）标 n、旁白。
 5. NC：仅列出本段新出现的说话角色（已在已知角色表中的不要重复；不要写旁白/未知角色）。绝不重复声线：核对下方「已知角色」，严禁同性别角色撞音（年龄段+音区+音质+语速）；严禁“播音腔/电台腔/广播剧腔”，要求像现代都市电视剧真实同期对白。
+   - 严禁把**对话里称呼对方的称谓**（如小舅/爸/妈/哥/姐/老板/经理）当作说话人自己的名字或别名！
+   - 别名列严禁填“空/无/暂无”或泛称（姐姐/阿姨/经理/小舅/店长/老头/小丫头/服务员等），无专属绰号就彻底留空（必须保留两个紧挨的竖线 `||`，绝不可省略竖线导致声线描述错位进别名列）。
+   - 严禁把「已知角色」中已有的角色名或别名填为新角色别名；若已知角色后文揭晓真名，优先继续沿用「已知角色」里的原名以保持音色一致。
 6. S：每一行必须有一条。标准角色名/说话人字段**只写纯角色名**（如“苏清”），严禁附带括号、性别、别名或冒号声线说明！
 7. 不要输出 P| 行：多音字与专有名词发音统一由本地确定性词典（pronunciation.py + pronunciation.json）控制，严禁模型自行注音。"""
 
@@ -403,7 +416,105 @@ def _normalize_pinyin_notes(raw: Any) -> dict[str, str]:
 
 _CHAR_META_SUFFIX_RE = re.compile(r"[\(（\[【:：].*$")
 _CHAR_PAREN_CONTENT_RE = re.compile(r"[\(（]([^\)）]+)[\)）]")
+_ALIAS_PREFIX_RE = re.compile(r"^(?:别名|绰号|外号|又称|简称)[=：:\s]*")
 _NARRATOR_SYNONYMS = frozenset({"旁白", "叙述者", "作者", "旁白君", "解说"})
+
+JUNK_ALIASES = frozenset({
+    "空", "无", "暂无", "无别名", "none", "null", "n/a", "-", "—", "未知", "未知角色", "旁白",
+})
+GENERIC_BLOCKED_ALIASES = frozenset({
+    "小舅", "大舅", "二舅", "舅舅", "舅妈", "叔叔", "大叔", "阿姨", "姐姐", "大姐",
+    "妹妹", "哥哥", "大哥", "弟弟", "老爸", "老妈", "爸爸", "妈妈", "父亲", "母亲",
+    "老公", "老婆", "爷爷", "奶奶", "老头", "老太太", "老爷子", "丫头", "小丫头",
+    "姑娘", "小姑娘", "小姐", "先生", "女士", "老板", "经理", "副总", "主管", "主任",
+    "院长", "校长", "局长", "队长", "店长", "店员", "导购", "导购姐", "服务员", "服务生",
+    "司机", "师傅", "老师", "医生", "护士", "警察", "警官", "警员", "保安", "门卫",
+    "秘书", "助理", "兄弟", "小子", "小伙", "小伙子", "美女", "帅哥", "姑奶奶",
+    "大爷", "大妈", "大娘", "大伯", "小妹", "小弟", "哥们", "同志", "同学", "学长",
+    "学妹", "前辈",
+})
+_VOICE_DESC_ALIAS_HINTS = (
+    "男声", "女声", "童声", "音区", "吐字", "语速", "语气", "烟嗓", "声线", "冷哼",
+    "叹气", "清脆", "低沉", "柔意", "干练", "松弛", "洪亮", "沙哑", "偏细", "偏亮",
+    "明快", "讨好", "催促", "带笑", "哭腔", "傲意", "倔强", "痞感", "天真", "缓慢",
+    "幽默", "礼貌", "柔和", "强势", "女性声", "男性声", "副主管声", "总裁声", "千金女",
+    "教师声", "司机声",
+)
+
+
+def _is_voice_desc_fragment(s: str) -> bool:
+    txt = (s or "").strip()
+    if not txt:
+        return False
+    if len(txt) >= 8:
+        return True
+    if any(k in txt for k in _VOICE_DESC_ALIAS_HINTS):
+        return True
+    if re.search(r"([二三四五六七八]十|\d{2})\s*岁", txt):
+        return True
+    if "岁" in txt and len(txt) >= 4:
+        return True
+    return False
+
+
+def _clean_alias_token(raw: str) -> str:
+    s = (raw or "").strip().strip("“”\"'‘’「」『』《》")
+    s = _ALIAS_PREFIX_RE.sub("", s).strip()
+    return _clean_char_name(s)
+
+
+def sanitize_aliases(
+    raw_aliases: list[str],
+    cname: str,
+    canonical_names: set[str],
+    existing_char_map: dict[str, str] | None = None,
+) -> list[str]:
+    """Keep only clean, non-generic, non-colliding aliases."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_aliases or []:
+        a = _clean_alias_token(str(raw))
+        if not a or a in seen:
+            continue
+        if len(a) < 2 or a == cname:
+            continue
+        if a.lower() in JUNK_ALIASES or a in JUNK_ALIASES:
+            continue
+        if a in GENERIC_BLOCKED_ALIASES:
+            continue
+        if _is_voice_desc_fragment(a):
+            continue
+        if a in canonical_names:
+            continue
+        if existing_char_map is not None and existing_char_map.get(a) not in (None, cname):
+            continue
+        seen.add(a)
+        out.append(a)
+    return out
+
+
+def build_char_map(chars: list[dict[str, Any]]) -> dict[str, str]:
+    """Build immutable 2-pass character alias map: canonical names always win; first alias wins."""
+    ordered = sorted(chars, key=lambda c: int(c.get("id", 0) or 0))
+    char_map: dict[str, str] = {}
+    # Pass 1: immutable canonical names
+    for c in ordered:
+        cname = str(c.get("name") or "").strip()
+        if not cname:
+            continue
+        char_map[cname] = cname
+        cleaned = _clean_char_name(cname)
+        if cleaned and cleaned not in char_map:
+            char_map[cleaned] = cname
+    canonical_names = set(char_map.keys())
+    # Pass 2: sanitized non-generic aliases (first-come wins)
+    for c in ordered:
+        cname = str(c.get("name") or "").strip()
+        if not cname:
+            continue
+        for a in sanitize_aliases(list(c.get("aliases") or []), cname, canonical_names, char_map):
+            char_map.setdefault(a, cname)
+    return char_map
 
 
 def _clean_char_name(name: str) -> str:
@@ -472,15 +583,73 @@ def merge_safe_short_narrations(segments: list[dict[str, Any]], max_merged_chars
     return merged
 
 
-def _format_char_table(chars: list[dict[str, Any]]) -> str:
-    # Keep strictly stable id-ascending append-only ordering to maximize Strata KV prefix-cache hit rate!
+def _select_active_chars(
+    book_id: str,
+    chapter_id: int,
+    win_text: str,
+    all_chars: list[dict[str, Any]],
+    seg_counts: dict[str, int],
+    recent_speakers: set[str],
+    max_chars: int = 75,
+) -> list[dict[str, Any]]:
+    """Select context-aware character subset so no character mentioned in win_text is ever hidden."""
+    ordered = sorted(all_chars, key=lambda c: int(c.get("id", 0) or 0))
+    canonical_names = {str(c.get("name") or "").strip() for c in ordered if str(c.get("name") or "").strip()}
+    selected_ids: set[int] = set()
+    p1: list[dict[str, Any]] = []
+    p2: list[dict[str, Any]] = []
+    p3: list[dict[str, Any]] = []
+
+    for c in ordered:
+        cid = int(c.get("id", 0) or 0)
+        cname = str(c.get("name") or "").strip()
+        if not cname:
+            continue
+        safe_aliases = sanitize_aliases(list(c.get("aliases") or []), cname, canonical_names - {cname})
+        mentioned = (
+            cname == "旁白"
+            or (len(cname) >= 2 and cname in win_text)
+            or any(len(a) >= 2 and a in win_text for a in safe_aliases)
+        )
+        if mentioned:
+            p1.append(c)
+            selected_ids.add(cid)
+        elif cname in recent_speakers:
+            p2.append(c)
+        else:
+            p3.append(c)
+
+    chosen: list[dict[str, Any]] = list(p1)
+    rem = max(0, max_chars - len(chosen))
+    p2_sorted = sorted(p2, key=lambda c: (-seg_counts.get(c["name"], 0), int(c.get("id", 0) or 0)))
+    for c in p2_sorted[:rem]:
+        cid = int(c.get("id", 0) or 0)
+        if cid not in selected_ids:
+            chosen.append(c)
+            selected_ids.add(cid)
+    rem = max(0, max_chars - len(chosen))
+    if rem > 0:
+        p3_sorted = sorted(p3, key=lambda c: (-seg_counts.get(c["name"], 0), int(c.get("id", 0) or 0)))
+        for c in p3_sorted[:rem]:
+            cid = int(c.get("id", 0) or 0)
+            if cid not in selected_ids:
+                chosen.append(c)
+                selected_ids.add(cid)
+
+    return sorted(chosen, key=lambda c: int(c.get("id", 0) or 0))
+
+
+def _format_char_table(chars: list[dict[str, Any]], max_rows: int = 90) -> str:
+    # Keep strictly stable id-ascending ordering to maximize Strata KV prefix-cache hit rate!
     # Avoid `Name(f,alias): desc` formatting that LLMs tend to copy verbatim into S| speaker fields.
     ordered = sorted(chars, key=lambda c: int(c.get("id", 0) or 0))
+    canonical_names = {str(c.get("name") or "").strip() for c in ordered if str(c.get("name") or "").strip()}
     lines = []
-    for c in ordered[:60]:
+    for c in ordered[:max_rows]:
         cname = _clean_char_name(c["name"]) or c["name"]
         g = "m" if c.get("gender") == "male" else ("f" if c.get("gender") == "female" else "?")
-        aliases = "/".join(a for a in c.get("aliases", []) if a and a != cname)
+        safe_aliases = sanitize_aliases(list(c.get("aliases") or []), cname, canonical_names - {cname})
+        aliases = "/".join(safe_aliases)
         alias_str = f" | 别名={aliases}" if aliases else ""
         desc = (c.get("voice_desc") or "").strip()[:24]
         lines.append(f"- 角色名={cname} | 性别={g}{alias_str} | 声线={desc}")
@@ -510,20 +679,34 @@ def parse_chapter(
     if not items:
         raise ValueError(f"Chapter {chapter_id} yielded no text items.")
 
-    # Load existing characters, alias map & per-gender voice registry (zero-VRAM anti-dup)
+    # Load existing characters, immutable 2-pass alias map & per-gender voice registry
     existing_chars = get_characters(book_id)
-    char_map: dict[str, str] = {}
+    char_map = build_char_map(existing_chars)
+    canonical_names = {str(c.get("name") or "").strip() for c in existing_chars if str(c.get("name") or "").strip()}
     existing_descs_by_gender: dict[str, list[str]] = {"male": [], "female": [], "unknown": []}
     for c in existing_chars:
-        char_map[c["name"]] = c["name"]
-        for a in c.get("aliases", []):
-            if a:
-                char_map[a] = c["name"]
         g = c.get("gender") or "unknown"
         if g not in existing_descs_by_gender:
             g = "unknown"
         if c.get("voice_desc"):
             existing_descs_by_gender[g].append(c["voice_desc"])
+
+    # Lightweight DB queries once per chapter for relevance-ranked character window selection
+    with tx() as conn:
+        seg_counts = {
+            r["speaker"]: int(r["cnt"])
+            for r in conn.execute(
+                "SELECT speaker, COUNT(*) AS cnt FROM segments WHERE book_id = ? GROUP BY speaker",
+                (book_id,),
+            ).fetchall()
+        }
+        recent_speakers = {
+            r["speaker"]
+            for r in conn.execute(
+                "SELECT DISTINCT speaker FROM segments WHERE book_id = ? AND chapter_id BETWEEN ? AND ?",
+                (book_id, max(1, chapter_id - 5), chapter_id - 1),
+            ).fetchall()
+        }
 
     prev_ch_tail = _get_prev_chapter_tail(book_id, chapter_id, max_chars=160)
     windows = _make_item_windows(items, max_chars=3800)
@@ -546,8 +729,18 @@ def parse_chapter(
         else:
             prev_block = prev_ch_tail
 
-        active_chars = get_characters(book_id)[:60]
-        char_list_str = _format_char_table(active_chars)
+        all_chars_now = get_characters(book_id)
+        win_text = "\n".join(it["text"] for it in win_items)
+        active_chars = _select_active_chars(
+            book_id,
+            chapter_id,
+            win_text,
+            all_chars_now,
+            seg_counts,
+            recent_speakers,
+            max_chars=75,
+        )
+        char_list_str = _format_char_table(active_chars, max_rows=max(90, len(active_chars)))
 
         user_prompt = (
             f"章节：{ch['title']}（窗口 {w_idx + 1}/{len(windows)}，共 {len(win_items)} 行，行号 0~{len(win_items)-1}）\n\n"
@@ -618,9 +811,25 @@ def parse_chapter(
                     if len(parts) >= 2 and parts[1]:
                         cname = parts[1]
                         gender = parts[2] if len(parts) >= 3 else ""
-                        aliases = parts[3] if len(parts) >= 4 else ""
-                        vdesc = parts[4] if len(parts) >= 5 else ""
-                        new_chars_raw.append([cname, gender, aliases, vdesc])
+                        if len(parts) == 4:
+                            field3 = parts[3]
+                            if (
+                                _is_voice_desc_fragment(field3)
+                                or len(field3) >= 10
+                                or any(ch_p in field3 for ch_p in ("，", "。", "；"))
+                            ):
+                                aliases_raw = ""
+                                vdesc = field3
+                            else:
+                                aliases_raw = field3
+                                vdesc = ""
+                        elif len(parts) >= 5:
+                            aliases_raw = parts[3]
+                            vdesc = "，".join(p for p in parts[4:] if p)
+                        else:
+                            aliases_raw = ""
+                            vdesc = ""
+                        new_chars_raw.append([cname, gender, aliases_raw, vdesc])
                 elif ln.startswith("S|"):
                     parts = [p.strip() for p in ln.split("|")]
                     if len(parts) >= 4:
@@ -703,11 +912,21 @@ def parse_chapter(
                     vdesc = str(nc.get("voice_desc", "")).strip()
 
                 cname = _clean_char_name(cname)
-                aliases = [a for a in (_clean_char_name(x) for x in aliases) if a and a != cname]
+                raw_alias_tokens = [a for a in (_clean_alias_token(x) for x in aliases) if a and a != cname]
+                if not vdesc:
+                    desc_rescued = [a for a in raw_alias_tokens if _is_voice_desc_fragment(a)]
+                    if desc_rescued:
+                        vdesc = "，".join(desc_rescued)
                 if not cname or cname in ("旁白", "未知角色"):
                     continue
-                if gender == "unknown":
+                strict_g = infer_strict_name_gender(cname)
+                if strict_g in ("male", "female"):
+                    if gender in ("male", "female") and gender != strict_g:
+                        log(f"[Guard] Overrode gender for '{cname}': LLM={gender} -> strict={strict_g}")
+                    gender = strict_g
+                elif gender == "unknown":
                     gender = infer_gender_hint(cname, vdesc)
+                age_group = infer_age_group(cname, vdesc, age_group)
                 if cname in char_map:
                     canon_name = char_map[cname]
                     existing_row = conn.execute(
@@ -722,32 +941,46 @@ def parse_chapter(
                         is_generic = ex_vd.startswith("自然清晰的现代都市角色声音（") or not ex_vd.strip()
                         if ex_g == "unknown" and (not ex_ref or is_generic):
                             new_g = gender if gender != "unknown" else infer_gender_hint(canon_name, vdesc)
+                            new_age = infer_age_group(canon_name, vdesc, age_group)
                             new_vd = vdesc or (
                                 "24岁清甜灵动的现代都市女声，语调起伏鲜活，吐字轻快"
                                 if new_g == "female"
                                 else "25岁清朗干净、带少年松弛感的都市男声，音色偏亮"
                             )
-                            new_vd = build_voicedesign_prompt(canon_name, new_g, age_group, new_vd)
+                            new_vd = build_voicedesign_prompt(canon_name, new_g, new_age, new_vd)
                             new_vd, was_deduped = _deduplicate_voice_desc(
-                                new_vd, new_g, existing_descs_by_gender.get(new_g, [])
+                                new_vd,
+                                new_g,
+                                existing_descs_by_gender.get(new_g, []),
+                                age_group=new_age,
+                                name=canon_name,
                             )
                             if was_deduped:
                                 deduped_voices += 1
-                                new_vd = build_voicedesign_prompt(canon_name, new_g, age_group, new_vd)
+                                new_vd = build_voicedesign_prompt(canon_name, new_g, new_age, new_vd)
                             try:
                                 cur_aliases = json.loads(existing_row["aliases_json"] or "[]")
                             except Exception:
                                 cur_aliases = []
-                            merged_aliases = list(dict.fromkeys([*cur_aliases, *aliases]))
+                            merged_aliases = sanitize_aliases(
+                                [*cur_aliases, *raw_alias_tokens],
+                                canon_name,
+                                canonical_names - {canon_name},
+                                char_map,
+                            )
                             conn.execute(
                                 "UPDATE characters SET gender = ?, age_group = ?, voice_desc = ?, aliases_json = ? WHERE id = ?",
-                                (new_g, age_group, new_vd, json.dumps(merged_aliases, ensure_ascii=False), existing_row["id"]),
+                                (new_g, new_age, new_vd, json.dumps(merged_aliases, ensure_ascii=False), existing_row["id"]),
                             )
                             existing_descs_by_gender.setdefault(new_g, []).append(new_vd)
-                            for a in aliases:
-                                char_map[a] = canon_name
+                            for a in merged_aliases:
+                                char_map.setdefault(a, canon_name)
                             log(f"Upgraded unknown char '{canon_name}' -> gender={new_g}, desc={new_vd[:40]}")
                     continue
+                if cname in GENERIC_BLOCKED_ALIASES and any(t in char_map for t in raw_alias_tokens):
+                    log(f"[Guard] Rejected vocative-inversion NC '{cname}' colliding with existing char: {raw_alias_tokens}")
+                    continue
+                aliases = sanitize_aliases(raw_alias_tokens, cname, canonical_names, char_map)
                 if not vdesc:
                     vdesc = (
                         "24岁清甜灵动的现代都市女声，语调起伏鲜活，吐字轻快"
@@ -756,12 +989,16 @@ def parse_chapter(
                     )
                 vdesc = build_voicedesign_prompt(cname, gender, age_group, vdesc)
                 vdesc, was_deduped = _deduplicate_voice_desc(
-                    vdesc, gender, existing_descs_by_gender.get(gender, [])
+                    vdesc,
+                    gender,
+                    existing_descs_by_gender.get(gender, []),
+                    age_group=age_group,
+                    name=cname,
                 )
                 if was_deduped:
                     deduped_voices += 1
                     vdesc = build_voicedesign_prompt(cname, gender, age_group, vdesc)
-                    log(f"Voice dedup guard adjusted '{cname}' ({gender}) -> {vdesc[:40]}")
+                    log(f"Voice dedup guard adjusted '{cname}' ({gender}/{age_group}) -> {vdesc[:40]}")
                 existing_descs_by_gender.setdefault(gender, []).append(vdesc)
                 conn.execute(
                     """
@@ -771,9 +1008,10 @@ def parse_chapter(
                     """,
                     (book_id, cname, json.dumps(aliases, ensure_ascii=False), gender, age_group, vdesc),
                 )
+                canonical_names.add(cname)
                 char_map[cname] = cname
                 for a in aliases:
-                    char_map[a] = cname
+                    char_map.setdefault(a, cname)
                 new_chars_added += 1
 
         # Assemble verbatim segments in exact original order
@@ -806,7 +1044,9 @@ def parse_chapter(
                     if spk == "旁白":
                         stype = "narrator"
                     elif spk not in char_map and spk != "未知角色":
-                        inferred_g = infer_gender_hint(spk, "")
+                        inferred_g = infer_strict_name_gender(spk)
+                        if inferred_g == "unknown":
+                            inferred_g = infer_gender_hint(spk, "")
                         if inferred_g == "unknown":
                             ctx_text = " ".join(
                                 win_items[j]["text"]
@@ -818,13 +1058,14 @@ def parse_chapter(
                                 inferred_g = "female"
                             elif has_he and not has_she:
                                 inferred_g = "male"
+                        inferred_age = infer_age_group(spk, "")
                         if inferred_g == "female":
                             auto_vdesc = build_voicedesign_prompt(
-                                spk, "female", "adult", f"自然清晰的现代都市女性声音（{spk}），吐字清楚，语速适中"
+                                spk, "female", inferred_age, f"自然清晰的现代都市女性声音（{spk}），吐字清楚，语速适中"
                             )
                         elif inferred_g == "male":
                             auto_vdesc = build_voicedesign_prompt(
-                                spk, "male", "adult", f"自然清晰的现代都市男性声音（{spk}），吐字清楚，语速适中"
+                                spk, "male", inferred_age, f"自然清晰的现代都市男性声音（{spk}），吐字清楚，语速适中"
                             )
                         else:
                             auto_vdesc = f"自然清晰的现代都市角色声音（{spk}），吐字清楚，语速适中"
@@ -832,11 +1073,12 @@ def parse_chapter(
                             conn.execute(
                                 """
                                 INSERT INTO characters(book_id, name, aliases_json, gender, age_group, voice_desc)
-                                VALUES(?, ?, '[]', ?, 'adult', ?)
+                                VALUES(?, ?, '[]', ?, ?, ?)
                                 ON CONFLICT(book_id, name) DO NOTHING
                                 """,
-                                (book_id, spk, inferred_g, auto_vdesc),
+                                (book_id, spk, inferred_g, inferred_age, auto_vdesc),
                             )
+                        canonical_names.add(spk)
                         char_map[spk] = spk
                         new_chars_added += 1
                     if spk not in ("旁白", "未知角色"):

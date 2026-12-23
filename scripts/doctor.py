@@ -112,6 +112,21 @@ def main() -> int:
             f"batch={config.INDEXTTS_BATCH_SIZE}/win={config.INDEXTTS_CHAPTER_WINDOW}/ref={config.INDEXTTS_S2MEL_MAX_REF_SEC}s, "
             f"compile={config.INDEXTTS_USE_TORCH_COMPILE}, rules={len(pronunciation.BUILTIN_POLYPHONE_RULES)}"
         )
+        for b in db.list_books():
+            audit = db.audit_book_characters(b["book_id"])
+            if audit["total_issues"] == 0:
+                print(
+                    f"[OK]   Char DB audit : {b['title']} "
+                    f"({audit['total_chars']} chars, 0 issues)"
+                )
+            else:
+                print(
+                    f"[WARN] Char DB audit : {b['title']} has {audit['total_issues']} issue(s) "
+                    f"(hijack={len(audit['canonical_hijacks'])}, shared={len(audit['shared_aliases'])}, "
+                    f"junk={len(audit['junk_or_generic_aliases'])}, gender={len(audit['gender_contradictions'])}, "
+                    f"age={len(audit['age_contradictions'])})"
+                )
+                warnings += 1
     except Exception as e:
         print(f"[FAIL] Studio import/DB error: {e}")
         failures += 1

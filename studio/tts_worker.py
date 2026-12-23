@@ -234,6 +234,27 @@ def _check_wav(path: str, text: str) -> tuple[bool, float, float, str]:
             return False, dur, rms, f"too fast ({spc:.3f}s/ch, possible skip)"
         if spc > 0.85:
             return False, dur, rms, f"too slow ({spc:.3f}s/ch, possible loop)"
+    # Catch rare GPT dead-silence hallucinations inside otherwise normal-length WAVs
+    hop = max(1, sr // 20)  # 50ms frames
+    nf = len(data) // hop
+    if nf >= 4:
+        fr_rms = np.sqrt(np.mean(data[: nf * hop].reshape(nf, hop) ** 2, axis=1))
+        sil = fr_rms < 0.003
+        idx_on = np.where(~sil)[0]
+        if len(idx_on) >= 2:
+            inner = sil[idx_on[0] : idx_on[-1] + 1]
+            max_run = 0
+            cur = 0
+            for flag in inner:
+                if flag:
+                    cur += 1
+                    if cur > max_run:
+                        max_run = cur
+                else:
+                    cur = 0
+            gap_s = max_run * 0.05
+            if gap_s >= 2.2:
+                return False, dur, rms, f"internal silence gap {gap_s:.2f}s (possible hallucination)"
     return True, dur, rms, ""
 
 

@@ -183,7 +183,22 @@ def api_chapters(book_id: str, limit: int = 200, offset: int = 0):
 
 @app.get("/api/books/{book_id}/characters")
 def api_characters(book_id: str):
-    return get_characters(book_id)
+    chars = get_characters(book_id)
+    with tx() as conn:
+        rows = conn.execute(
+            "SELECT speaker, COUNT(*) AS cnt, "
+            "SUM(CASE WHEN synth_status IN ('done','wav_ready') THEN 1 ELSE 0 END) AS voiced "
+            "FROM segments WHERE book_id=? GROUP BY speaker",
+            (book_id,),
+        ).fetchall()
+    seg_total = {r["speaker"]: int(r["cnt"]) for r in rows}
+    seg_voiced = {r["speaker"]: int(r["voiced"] or 0) for r in rows}
+    for c in chars:
+        rp = c.get("ref_audio_path")
+        c["seg_count"] = seg_total.get(c["name"], 0)
+        c["voiced_seg_count"] = seg_voiced.get(c["name"], 0)
+        c["audio_mtime"] = Path(rp).stat().st_mtime if (rp and Path(rp).is_file()) else 0.0
+    return chars
 
 
 @app.get("/api/characters/{char_id}/audio")
@@ -194,14 +209,46 @@ def api_char_audio(char_id: int, book_id: str):
     raise HTTPException(404, "Reference audio not found")
 
 
+class CharUpdateReq(BaseModel):
+    voice_desc: str | None = None
+    gender: str | None = None
+
+
+@app.put("/api/books/{book_id}/characters/{char_id}")
+def api_update_character(book_id: str, char_id: int, req: CharUpdateReq):
+    sets: list[str] = []
+    params: list[Any] = []
+    if req.voice_desc is not None:
+        sets.append("voice_desc=?")
+        params.append(req.voice_desc.strip())
+    if req.gender is not None and req.gender in ("male", "female", "unknown"):
+        sets.append("gender=?")
+        params.append(req.gender)
+    if not sets:
+        raise HTTPException(400, "No fields to update")
+    params.extend([char_id, book_id])
+    with tx() as conn:
+        cur = conn.execute(f"UPDATE characters SET {', '.join(sets)} WHERE id=? AND book_id=?", params)
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Character not found")
+    return {"ok": True, "char_id": char_id, "voice_desc": req.voice_desc, "gender": req.gender}
+
+
 class VoiceRegenReq(BaseModel):
     voice_desc: str | None = None
+    gender: str | None = None
+    direct_prompt: bool = True
 
 
 @app.post("/api/books/{book_id}/characters/{char_id}/regen")
 def api_regen_voice(book_id: str, char_id: int, req: VoiceRegenReq):
-    path = regenerate_character_voice(book_id, char_id, req.voice_desc)
-    return {"ok": True, "ref_audio_path": path}
+    return regenerate_character_voice(
+        book_id,
+        char_id,
+        req.voice_desc,
+        gender=req.gender,
+        direct_prompt=req.direct_prompt,
+    )
 
 
 @app.post("/api/books/{book_id}/characters/{char_id}/upload-voice")
@@ -222,13 +269,22 @@ async def api_upload_voice(book_id: str, char_id: int, file: UploadFile = File(.
 
 class CandReq(BaseModel):
     voice_desc: str | None = None
+    gender: str | None = None
     count: int = 3
+    direct_prompt: bool = True
 
 
 @app.post("/api/books/{book_id}/characters/{char_id}/candidates")
 def api_gen_candidates(book_id: str, char_id: int, req: CandReq):
-    cands = generate_voice_candidates(book_id, char_id, req.voice_desc, count=req.count)
-    return {"ok": True, "candidates": cands}
+    res = generate_voice_candidates(
+        book_id,
+        char_id,
+        req.voice_desc,
+        count=req.count,
+        gender=req.gender,
+        direct_prompt=req.direct_prompt,
+    )
+    return {"ok": True, **res}
 
 
 @app.get("/api/books/{book_id}/characters/{char_id}/candidate-audio/{filename}")

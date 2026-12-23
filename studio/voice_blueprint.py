@@ -93,7 +93,9 @@ def build_voicedesign_prompt(name: str, gender: str, age_group: str, raw_desc: s
     has_pace = any(k in desc for k in PACE_HINTS)
 
     if name == "旁白":
-        if len(desc) >= 48 and has_reg and has_pace and ("平淡" in desc or "平直" in desc or "日常故事" in desc):
+        if len(desc) >= 12:
+            if not any(k in desc for k in ("拒绝播音", "不端腔", "不朗诵")):
+                return f"{desc}。不拿腔不刻意加重音，彻底拒绝播音腔、电台主持感和朗诵腔。"
             return desc
         return (
             "一位34岁左右沉静平淡的现代都市男性，中低音区干净稳重、语调平直克制、情绪起伏很少，"

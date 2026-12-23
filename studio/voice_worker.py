@@ -204,9 +204,10 @@ def main():
         name = task["name"]
         gender = task.get("gender", "")
         age_group = task.get("age_group", "adult")
-        raw_desc = task.get("voice_desc", "")
+        raw_desc = (task.get("voice_desc") or "").strip()
         out_wav = task["out_wav"]
         skip_guard = bool(task.get("skip_acoustic_guard", False))
+        direct_prompt = bool(task.get("direct_prompt", False)) and bool(raw_desc)
         is_narrator = (name == "旁白")
         is_core = bool(task.get("is_core", True)) or is_narrator
         is_gentle_or_elder = any(k in f"{name} {raw_desc}" for k in ("旁白", "母", "妈", "虚弱", "老年", "温和"))
@@ -214,7 +215,7 @@ def main():
         norm_gender = "female" if female else "male"
         allow_high_male = any(k in f"{name} {raw_desc}" for k in ("少年", "孩", "童", "尖"))
 
-        base_prompt = raw_desc if skip_guard else build_voicedesign_prompt(name, norm_gender, age_group, raw_desc)
+        base_prompt = raw_desc if (skip_guard or direct_prompt) else build_voicedesign_prompt(name, norm_gender, age_group, raw_desc)
         sample_text = task.get("sample_text") or pick_audition_text(name, norm_gender, raw_desc)
         Path(out_wav).parent.mkdir(parents=True, exist_ok=True)
 
@@ -223,7 +224,7 @@ def main():
             stem = Path(out_wav).with_suffix("")
             cand_list = []
             for c_idx in range(args.candidates):
-                prompt = mutate_prompt_for_separation(base_prompt, norm_gender, c_idx)
+                prompt = base_prompt if (direct_prompt and c_idx == 0) else mutate_prompt_for_separation(base_prompt, norm_gender, c_idx)
                 cand_path = f"{stem}_cand{c_idx + 1}.wav"
                 t1 = time.perf_counter()
                 wavs, sr = model.generate_voice_design(
@@ -234,12 +235,13 @@ def main():
                 wav = np.asarray(wavs[0], dtype=np.float32)
                 wav, cleaned_gaps = clean_ref_audio_breaths(wav, sr)
                 st = _analyze_wav(wav, sr, campplus)
+                gen_sec = time.perf_counter() - t1
                 sf.write(cand_path, wav, sr)
                 sim_narr, max_core, closest_core, max_all, closest_all = _eval_similarity(st["emb"], refs, is_narrator)
                 print(
                     f"[VoiceWorker] ({idx}/{len(tasks)}) {name} cand{c_idx+1}: dur={st['dur']:.2f}s "
                     f"f0={st['f0_med']:.0f}Hz(±{st['f0_std']:.0f}) core_sim={max_core:.2f}({closest_core}) "
-                    f"max_sim={max_all:.2f}({closest_all}) debreath={len(cleaned_gaps)} gen={time.perf_counter()-t1:.1f}s",
+                    f"max_sim={max_all:.2f}({closest_all}) debreath={len(cleaned_gaps)} gen={gen_sec:.1f}s",
                     flush=True,
                 )
                 cand_list.append({
@@ -253,6 +255,7 @@ def main():
                     "sim_narrator": round(sim_narr, 3),
                     "max_sim": round(max_all, 3),
                     "closest_name": closest_all,
+                    "gen_sec": round(gen_sec, 1),
                     "prompt_used": prompt,
                 })
             results.append({
@@ -264,8 +267,12 @@ def main():
             })
             continue
 
+        # Direct prompt mode: 1 verbatim take with full CPU CAMPPlus metrics (retry up to 2x only on invalid audio)
         # Tiered guarded generation mode: core cast strict (up to 3 tries), minor NPCs relaxed (up to 2 tries)
-        max_attempts = 2 if (skip_guard or not is_core) else 3
+        if direct_prompt:
+            max_attempts = 2
+        else:
+            max_attempts = 2 if (skip_guard or not is_core) else 3
         narr_limit = min(args.max_sim_narrator, 0.58) if is_core else args.max_sim_minor_narrator
         core_limit = min(args.max_sim_other, 0.70) if is_core else args.max_sim_minor_core
         best_score = -1e9
@@ -273,10 +280,11 @@ def main():
         best_sr = 24000
         best_meta: dict[str, Any] = {}
         last_err = ""
+        task_t0 = time.perf_counter()
 
         for attempt in range(max_attempts):
             try:
-                prompt = base_prompt if skip_guard else mutate_prompt_for_separation(base_prompt, norm_gender, attempt)
+                prompt = base_prompt if (skip_guard or direct_prompt) else mutate_prompt_for_separation(base_prompt, norm_gender, attempt)
                 t1 = time.perf_counter()
                 wavs, sr = model.generate_voice_design(
                     text=sample_text,
@@ -300,6 +308,24 @@ def main():
                     break
 
                 sim_narr, max_core, closest_core, max_all, closest_all = _eval_similarity(st["emb"], refs, is_narrator)
+                if direct_prompt:
+                    best_wav, best_sr = wav, sr
+                    best_meta = {
+                        **st,
+                        "sim_narr": sim_narr,
+                        "max_other": max_all,
+                        "closest": closest_all or closest_core,
+                        "prompt": prompt,
+                    }
+                    print(
+                        f"[VoiceWorker] ({idx}/{len(tasks)}) {name}[direct/{norm_gender[0]}]: "
+                        f"dur={st['dur']:.2f}s f0={st['f0_med']:.0f}Hz(±{st['f0_std']:.0f}) "
+                        f"sim_narr={sim_narr:.2f} max_sim={max_all:.2f}({closest_all}) "
+                        f"gen={time.perf_counter()-t1:.1f}s",
+                        flush=True,
+                    )
+                    break
+
                 if female:
                     pitch_ok = st["f0_med"] >= 150.0
                 else:
@@ -333,6 +359,7 @@ def main():
                 last_err = str(e)
                 print(f"[VoiceWorker] {name} attempt {attempt+1} failed: {last_err}", flush=True)
 
+        gen_sec = time.perf_counter() - task_t0
         ok = best_wav is not None
         if ok:
             sf.write(out_wav, best_wav, best_sr)
@@ -356,7 +383,9 @@ def main():
             "sim_narrator": round(best_meta.get("sim_narr", 0.0), 3),
             "max_sim": round(best_meta.get("max_other", 0.0), 3),
             "closest_name": best_meta.get("closest", ""),
+            "gen_sec": round(gen_sec, 1),
             "prompt_used": best_meta.get("prompt", base_prompt),
+            "direct_prompt": direct_prompt,
             "ok": ok,
             "error": "" if ok else last_err,
         }

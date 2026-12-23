@@ -892,17 +892,124 @@ def run_chapters_pipeline(
                     _ACTIVE_JOB_ID = None
 
 
-def regenerate_character_voice(book_id: str, char_id: int, new_voice_desc: str | None = None) -> str:
-    """Regenerate a single character's reference WAV with Qwen3-TTS-VoiceDesign."""
-    if new_voice_desc is not None:
+def _update_char_meta(
+    book_id: str,
+    char_id: int,
+    voice_desc: str | None = None,
+    gender: str | None = None,
+) -> dict[str, Any]:
+    """Update a character's voice_desc and/or gender in DB and return the refreshed row."""
+    sets: list[str] = []
+    params: list[Any] = []
+    if voice_desc is not None:
+        sets.append("voice_desc=?")
+        params.append(voice_desc.strip())
+    if gender is not None and gender in ("male", "female", "unknown"):
+        sets.append("gender=?")
+        params.append(gender)
+    if sets:
+        params.extend([char_id, book_id])
         with tx() as conn:
-            conn.execute("UPDATE characters SET voice_desc=? WHERE id=? AND book_id=?", (new_voice_desc.strip(), char_id, book_id))
+            conn.execute(f"UPDATE characters SET {', '.join(sets)} WHERE id=? AND book_id=?", params)
+    target = next((c for c in get_characters(book_id) if c["id"] == char_id), None)
+    if not target:
+        raise ValueError("Character not found.")
+    return target
+
+
+def regenerate_character_voice(
+    book_id: str,
+    char_id: int,
+    new_voice_desc: str | None = None,
+    gender: str | None = None,
+    direct_prompt: bool = True,
+) -> dict[str, Any]:
+    """Regenerate ONLY the specified character's reference WAV and return full acoustic + prompt feedback."""
+    t0 = time.perf_counter()
+    target = _update_char_meta(book_id, char_id, voice_desc=new_voice_desc, gender=gender)
+    chars = get_characters(book_id)
+    with tx() as conn:
+        seg_rows = conn.execute(
+            "SELECT speaker, COUNT(*) AS cnt, "
+            "SUM(CASE WHEN synth_status IN ('done','wav_ready') THEN 1 ELSE 0 END) AS voiced "
+            "FROM segments WHERE book_id=? GROUP BY speaker",
+            (book_id,),
+        ).fetchall()
+    seg_total = {r["speaker"]: int(r["cnt"]) for r in seg_rows}
+    seg_voiced = {r["speaker"]: int(r["voiced"] or 0) for r in seg_rows}
+
+    voices_dir = PROJECTS_DIR / book_id / "voices"
+    voices_dir.mkdir(parents=True, exist_ok=True)
+    out_wav = str(voices_dir / f"char_{char_id:04d}.wav")
+    existing_refs = [
+        {
+            "name": c["name"],
+            "wav": c["ref_audio_path"],
+            "is_narrator": c["name"] == "旁白",
+            "is_core": (c["name"] == "旁白") or (seg_total.get(c["name"], 0) >= 10),
+        }
+        for c in chars
+        if c["id"] != char_id and c.get("ref_audio_path") and Path(c["ref_audio_path"]).is_file()
+    ]
+    tasks = [{
+        "char_id": char_id,
+        "name": target["name"],
+        "gender": target.get("gender", "unknown"),
+        "age_group": target.get("age_group", "adult"),
+        "voice_desc": target.get("voice_desc") or "",
+        "out_wav": out_wav,
+        "is_core": (target["name"] == "旁白") or (seg_total.get(target["name"], 0) >= 10),
+        "direct_prompt": bool(direct_prompt),
+    }]
     with GPU_LOCK:
-        _ensure_voices(book_id, None, lambda m: print(m, flush=True), force_char_ids={char_id})
-    for c in get_characters(book_id):
-        if c["id"] == char_id and c.get("ref_audio_path"):
-            return c["ref_audio_path"]
-    raise RuntimeError("Voice regeneration failed.")
+        with tempfile.TemporaryDirectory() as td:
+            in_json = Path(td) / "regen_tasks.json"
+            out_json = Path(td) / "regen_results.json"
+            refs_json = Path(td) / "existing_voices.json"
+            in_json.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
+            refs_json.write_text(json.dumps(existing_refs, ensure_ascii=False, indent=2), encoding="utf-8")
+            _run_worker(
+                [
+                    QWENTTS_PYTHON,
+                    VOICE_WORKER,
+                    "--model-dir", QWENTTS_MODEL_DIR,
+                    "--repo-dir", INDEX_TTS_REPO,
+                    "--campplus-ckpt", CAMPPLUS_CKPT,
+                    "--existing-voices-json", str(refs_json),
+                    "--tasks-json", str(in_json),
+                    "--out-json", str(out_json),
+                ],
+                lambda m: print(m, flush=True),
+            )
+            results = json.loads(out_json.read_text(encoding="utf-8"))
+    if not results or not results[0].get("ok") or not results[0].get("out_wav"):
+        err = results[0].get("error", "") if results else "empty worker output"
+        raise RuntimeError(f"Voice regeneration failed: {err}")
+    res = results[0]
+    wav_path = res["out_wav"]
+    with tx() as conn:
+        conn.execute("UPDATE characters SET ref_audio_path=? WHERE id=? AND book_id=?", (wav_path, char_id, book_id))
+    mtime = Path(wav_path).stat().st_mtime if Path(wav_path).is_file() else time.time()
+    return {
+        "ok": True,
+        "char_id": char_id,
+        "name": target["name"],
+        "gender": target.get("gender", "unknown"),
+        "voice_desc": target.get("voice_desc") or "",
+        "prompt_used": res.get("prompt_used", target.get("voice_desc") or ""),
+        "direct_prompt": bool(direct_prompt),
+        "ref_audio_path": wav_path,
+        "audio_mtime": mtime,
+        "duration_sec": res.get("duration_sec", 0.0),
+        "f0_med": res.get("f0_med", 0.0),
+        "f0_std": res.get("f0_std", 0.0),
+        "sim_narrator": res.get("sim_narrator", 0.0),
+        "max_sim": res.get("max_sim", 0.0),
+        "closest_name": res.get("closest_name", ""),
+        "gen_sec": res.get("gen_sec", 0.0),
+        "elapsed_sec": round(time.perf_counter() - t0, 1),
+        "affected_segments": seg_voiced.get(target["name"], 0),
+    }
 
 
 def generate_voice_candidates(
@@ -910,25 +1017,30 @@ def generate_voice_candidates(
     char_id: int,
     voice_desc: str | None = None,
     count: int = 3,
-) -> list[dict[str, Any]]:
+    gender: str | None = None,
+    direct_prompt: bool = True,
+) -> dict[str, Any]:
     """Generate N distinct voice candidates for auditioning in Studio Web UI."""
-    if voice_desc is not None:
-        with tx() as conn:
-            conn.execute(
-                "UPDATE characters SET voice_desc=? WHERE id=? AND book_id=?",
-                (voice_desc.strip(), char_id, book_id),
-            )
+    t0 = time.perf_counter()
+    target = _update_char_meta(book_id, char_id, voice_desc=voice_desc, gender=gender)
     chars = get_characters(book_id)
-    target = next((c for c in chars if c["id"] == char_id), None)
-    if not target:
-        raise ValueError("Character not found.")
+    with tx() as conn:
+        seg_total = {
+            r["speaker"]: int(r["cnt"])
+            for r in conn.execute("SELECT speaker, COUNT(*) AS cnt FROM segments WHERE book_id=? GROUP BY speaker", (book_id,)).fetchall()
+        }
 
     voices_dir = PROJECTS_DIR / book_id / "voices"
     voices_dir.mkdir(parents=True, exist_ok=True)
     out_wav = str(voices_dir / f"char_{char_id:04d}.wav")
 
     existing_refs = [
-        {"name": c["name"], "wav": c["ref_audio_path"], "is_narrator": c["name"] == "旁白"}
+        {
+            "name": c["name"],
+            "wav": c["ref_audio_path"],
+            "is_narrator": c["name"] == "旁白",
+            "is_core": (c["name"] == "旁白") or (seg_total.get(c["name"], 0) >= 10),
+        }
         for c in chars
         if c["id"] != char_id and c.get("ref_audio_path") and Path(c["ref_audio_path"]).is_file()
     ]
@@ -939,6 +1051,7 @@ def generate_voice_candidates(
         "age_group": target.get("age_group", "adult"),
         "voice_desc": target["voice_desc"] or "",
         "out_wav": out_wav,
+        "direct_prompt": bool(direct_prompt),
     }]
     with GPU_LOCK:
         with tempfile.TemporaryDirectory() as td:
@@ -963,7 +1076,13 @@ def generate_voice_candidates(
             )
             results = json.loads(out_json.read_text(encoding="utf-8"))
     if results and results[0].get("candidates"):
-        return results[0]["candidates"]
+        return {
+            "candidates": results[0]["candidates"],
+            "elapsed_sec": round(time.perf_counter() - t0, 1),
+            "gender": target.get("gender", "unknown"),
+            "voice_desc": target.get("voice_desc") or "",
+            "direct_prompt": bool(direct_prompt),
+        }
     raise RuntimeError("Candidate generation failed.")
 
 

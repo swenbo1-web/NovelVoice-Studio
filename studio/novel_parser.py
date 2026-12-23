@@ -117,28 +117,28 @@ TYPE_CODE_MAP = {
 
 MALE_TIMBRE_POOL: list[tuple[str, str, frozenset[str]]] = [
     ("烟嗓低沉", "微带颗粒感的烟嗓低沉男声，语调稳中带松弛，尾音微沉", frozenset({"adult", "middle", "elder"})),
-    ("清亮少年", "音区偏亮的清亮少年感男声，语速轻快活泼，语气鲜活", frozenset({"young"})),
+    ("清亮少年", "音区偏亮的清亮少年感男声，咬字鲜活、带青春朝气", frozenset({"young"})),
     ("磁性微带鼻音", "磁性温厚且微带鼻音共鸣的成熟男声，吐字舒展有厚度", frozenset({"adult", "middle"})),
-    ("粗犷豪爽洪亮", "嗓门洪亮、粗犷豪爽的大哥型男声，中气十足节奏干脆", frozenset({"adult", "middle", "elder"})),
-    ("冷冽偏细利落", "音色冷冽偏细的理性青年男声，语速偏快咬字利落", frozenset({"young", "adult"})),
-    ("温润书卷微缓", "温润雅致、带书卷气的儒雅男声，语速微缓起伏柔和", frozenset({"adult", "middle", "elder"})),
-    ("轻快痞气微扬", "带一丝玩味痞气的轻快都市男声，尾音微扬弹性明显", frozenset({"young", "adult"})),
+    ("粗犷豪爽洪亮", "嗓门洪亮、粗犷豪爽的大哥型男声，中气十足口吻直爽", frozenset({"adult", "middle", "elder"})),
+    ("冷冽偏细利落", "音色冷冽偏细的理性青年男声，咬字利落、情绪克制", frozenset({"young", "adult"})),
+    ("温润书卷儒雅", "温润雅致、带书卷气的儒雅男声，吐字柔和起伏自然", frozenset({"adult", "middle", "elder"})),
+    ("随性痞气微扬", "带一丝玩味痞气的都市男声，尾音微扬、口吻随性", frozenset({"young", "adult"})),
     ("沙哑老练沉稳", "略带沙哑沧桑的老练男声，胸腔共鸣偏低、沉稳有威慑", frozenset({"middle", "elder"})),
-    ("急促干练中音", "干脆利落的职场中音男声，语速偏急促、咬字清晰有力", frozenset({"adult", "middle"})),
+    ("干练清晰中音", "干脆利落的职场中音男声，咬字清晰有力、口吻果断", frozenset({"adult", "middle"})),
     ("阳光爽朗脆亮", "阳光爽朗、音色脆亮的青年男声，笑意自然情绪外放", frozenset({"young", "adult"})),
 ]
 
 FEMALE_TIMBRE_POOL: list[tuple[str, str, frozenset[str]]] = [
     ("清甜娇俏灵动", "清甜自然、娇俏灵动的年轻千金女声，尾音微扬起伏鲜活", frozenset({"young"})),
     ("清脆明艳御姐", "清脆明艳、有穿透力的都市御姐女声，气场明快不平淡", frozenset({"young", "adult"})),
-    ("软糯温柔微带气声", "软糯温柔、微带轻柔气声的治愈系女声，语调细腻舒缓", frozenset({"young", "adult"})),
+    ("软糯温柔微带气声", "软糯温柔、微带轻柔气声的治愈系女声，语调细腻柔和", frozenset({"young", "adult"})),
     ("低沉知性大气", "偏中低音区的知性大气女声，吐字从容沉稳有高级感", frozenset({"adult", "middle", "elder"})),
-    ("爽朗高亢利落", "嗓门偏亮、爽朗高亢的利落女声，节奏明快很有生活气", frozenset({"adult", "middle", "elder"})),
-    ("微嗲妩媚轻快", "微带娇嗲、妩媚轻快的都市女声，语调波浪感强", frozenset({"young", "adult"})),
+    ("爽朗高亢利落", "嗓门偏亮、爽朗高亢的利落女声，咬字爽利很有生活气", frozenset({"adult", "middle", "elder"})),
+    ("微嗲妩媚灵动", "微带娇嗲、妩媚灵动的都市女声，语调波浪感强", frozenset({"young", "adult"})),
     ("冷艳清冽微扬", "音色冷艳清冽、略带锋芒的年轻女声，吐字干净微扬", frozenset({"young", "adult"})),
-    ("元气少女脆甜", "脆甜元气、充满活力的少女感女声，语速轻快情绪明朗", frozenset({"young"})),
+    ("元气少女脆甜", "脆甜元气、充满活力的少女感女声，咬字灵动情绪明朗", frozenset({"young"})),
     ("沉稳干练中音", "沉稳干练的职场中音女声，咬字利落语气果断不拖沓", frozenset({"adult", "middle"})),
-    ("温和亲切慈祥", "温和亲切、带包容感的中长辈女声，语速平缓声音暖润", frozenset({"middle", "elder"})),
+    ("温和亲切慈祥", "温和亲切、带包容感的中长辈女声，声音暖润口吻慈和", frozenset({"middle", "elder"})),
 ]
 
 
@@ -232,7 +232,7 @@ S|行号整数|n或d或m|说话人|情绪码|强度0.0~0.34
 示例：
 SC|0-18|午后安静的别墅客厅|三年契约婚姻到期，夫妻体面谈离婚|克制冷淡
 SC|19-35|街道转角车旁|男主急着上车避开熟人，对话短暂利落|紧绷利落
-NC|李明|m|小李|25岁阳光爽朗、略带俏皮的年轻都市男声，语速偏快
+NC|李明|m|小李|25岁阳光爽朗、略带俏皮的年轻都市男声，音区清亮
 S|0|n|旁白|平|0.0
 S|1|d|林默|冷|0.20
 S|2|m|林默|轻嘲|0.19
@@ -255,7 +255,7 @@ S|20|d|苏清|急|0.21
    - 带引号 `“...”` 说出口的话一律标 `d`（对话），不要标 `m`！
    - 只有真正无引号的内心自问/心理念头才标 `m` 并填主角名；第三人称客观心理描写（如“林默自认为很从容…”、“这个女人并不像外表那么温和”）标 `n`（旁白）！
    - 80% 以上的旁白（n）必须标 平|0.0|！仅在极少数明确转折/氛围句给 0.08~0.14 的微弱情绪；叙述里强调的短引号词（如“债主”、“天价”）标 n、旁白。
-5. NC：仅列出本段新出现的说话角色（已在已知角色表中的不要重复；不要写旁白/未知角色）。绝不重复声线：核对下方「已知角色」，严禁同性别角色撞音（年龄段+音区+音质+语速）；严禁“播音腔/电台腔/广播剧腔”，要求像现代都市电视剧真实同期对白。
+5. NC：仅列出本段新出现的说话角色（已在已知角色表中的不要重复；不要写旁白/未知角色）。绝不重复声线：核对下方「已知角色」，严禁同性别角色撞音（年龄段+音区+音质+口吻；严禁写任何“语速偏快/缓慢/急促/轻快”等语速词，只描述声线音色与气质）；严禁“播音腔/电台腔/广播剧腔”，要求像现代都市电视剧真实同期对白。
    - 严禁把**对话里称呼对方的称谓**（如小舅/爸/妈/哥/姐/老板/经理）当作说话人自己的名字或别名！
    - 别名列严禁填“空/无/暂无”或泛称（姐姐/阿姨/经理/小舅/店长/老头/小丫头/服务员等），无专属绰号就彻底留空（必须保留两个紧挨的竖线 `||`，绝不可省略竖线导致声线描述错位进别名列）。
    - 严禁把「已知角色」中已有的角色名或别名填为新角色别名；若已知角色后文揭晓真名，优先继续沿用「已知角色」里的原名以保持音色一致。
@@ -943,7 +943,7 @@ def parse_chapter(
                             new_g = gender if gender != "unknown" else infer_gender_hint(canon_name, vdesc)
                             new_age = infer_age_group(canon_name, vdesc, age_group)
                             new_vd = vdesc or (
-                                "24岁清甜灵动的现代都市女声，语调起伏鲜活，吐字轻快"
+                                "24岁清甜灵动的现代都市女声，音区清亮、语调起伏鲜活"
                                 if new_g == "female"
                                 else "25岁清朗干净、带少年松弛感的都市男声，音色偏亮"
                             )
@@ -983,7 +983,7 @@ def parse_chapter(
                 aliases = sanitize_aliases(raw_alias_tokens, cname, canonical_names, char_map)
                 if not vdesc:
                     vdesc = (
-                        "24岁清甜灵动的现代都市女声，语调起伏鲜活，吐字轻快"
+                        "24岁清甜灵动的现代都市女声，音区清亮、语调起伏鲜活"
                         if gender == "female"
                         else "25岁清朗干净、带少年松弛感的都市男声，音色偏亮"
                     )
@@ -1061,14 +1061,14 @@ def parse_chapter(
                         inferred_age = infer_age_group(spk, "")
                         if inferred_g == "female":
                             auto_vdesc = build_voicedesign_prompt(
-                                spk, "female", inferred_age, f"自然清晰的现代都市女性声音（{spk}），吐字清楚，语速适中"
+                                spk, "female", inferred_age, f"自然清晰的现代都市女性声音（{spk}），吐字清楚"
                             )
                         elif inferred_g == "male":
                             auto_vdesc = build_voicedesign_prompt(
-                                spk, "male", inferred_age, f"自然清晰的现代都市男性声音（{spk}），吐字清楚，语速适中"
+                                spk, "male", inferred_age, f"自然清晰的现代都市男性声音（{spk}），吐字清楚"
                             )
                         else:
-                            auto_vdesc = f"自然清晰的现代都市角色声音（{spk}），吐字清楚，语速适中"
+                            auto_vdesc = f"自然清晰的现代都市角色声音（{spk}），吐字清楚"
                         with tx() as conn:
                             conn.execute(
                                 """
